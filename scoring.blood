@@ -1,0 +1,1188 @@
+/// Optimal-path dynamic programming scorer and guess estimators with exact parity
+/// against `zxcvbn 3.1.2` (`src/scoring.rs`).
+///
+/// Uses a flat single-allocation DP table (`Vec<DpNode>` + `[u32; 100]` sorted
+/// lists) instead of `5 * n` `HashMap`s, guaranteeing 100% deterministic output,
+/// saturating `u64` arithmetic, and unsaturated `f64` `guesses_log10` tracking.
+namespace zxcvbn
+
+/// Deterministic default reference year (`2026`). Callers needing another year
+/// may use [[zxcvbn_with_reference_year]].
+pub const DEFAULT_REFERENCE_YEAR: i32 = 2026i32
+
+/// Minimum distance in years assumed for date / recent-year guess estimates (`20`).
+pub const MIN_YEAR_SPACE: i32 = 20i32
+
+/// Brute-force character cardinality (`10`).
+pub const BRUTEFORCE_CARDINALITY: u64 = 10u64
+
+/// Additive penalty per additional match in a sequence (`10_000`).
+pub const MIN_GUESSES_BEFORE_GROWING_SEQUENCE: u64 = 10_000u64
+
+/// Minimum guesses for a 1-character submatch (`10`).
+pub const MIN_SUBMATCH_GUESSES_SINGLE_CHAR: u64 = 10u64
+
+/// Minimum guesses for a multi-character submatch (`50`).
+pub const MIN_SUBMATCH_GUESSES_MULTI_CHAR: u64 = 50u64
+
+priv const LOG10_2: f64 = 0.301_029_995_663_981_2
+priv const LOG10_4: f64 = 0.602_059_991_327_962_4
+priv const LOG10_10: f64 = 1.0
+priv const LOG10_11: f64 = 1.041_392_685_158_225_1
+priv const LOG10_50: f64 = 1.698_970_004_336_018_7
+priv const LOG10_365: f64 = 2.562_292_864_456_474_6
+priv const LOG10_10000: f64 = 4.0
+
+priv const DP_NONE: u32 = 0xFFFF_FFFFu32
+priv const BF_MATCH_IDX: u32 = 0xFFFF_FFFFu32
+
+/// Result of the internal DP scorer (used by both fast `score_only` and full `zxcvbn`).
+priv struct DpResult {
+    pub guesses: u64
+    pub guesses_log10: f64
+    pub pool: MatchPool
+    pub winners: Vec<InternalMatch>
+}
+
+/// One DP state entry stored in a flat pool per ending position `k`.
+@derive(Copy)
+priv struct DpNode {
+    pub seq_len: u16
+    pub is_bf: bool
+    pub bf_i: u16
+    pub match_idx: u32
+    pub pi: u64
+    pub pi_log10: f64
+    pub g: u64
+    pub g_log10: f64
+    pub next: u32
+}
+
+// ---------------------------------------------------------------------------
+// Exact combinatorial & log10 math helpers (parity with `src/scoring.rs`)
+// ---------------------------------------------------------------------------
+
+/// Saturating `u64` factorial (`20! = 2_432_902_008_176_640_000`, `>= 21! = u64.MAX`).
+pub fn factorial(n: u64) -> u64 {
+    let acc: u64 = 1u64
+    let x: u64 = 1u64
+    while x <= n {
+        acc = acc.saturating_mul(x)
+        x += 1u64
+    }
+    acc
+}
+
+/// Exact `log10(n!)`.
+pub fn log10_factorial(n: u64) -> f64 {
+    let sum: f64 = 0.0
+    let i: u64 = 1u64
+    while i <= n {
+        sum = sum + std.f64.log10(i.to_f64())
+        i += 1u64
+    }
+    sum
+}
+
+/// Saturating `u64` exponentiation `base^exp`.
+priv fn saturating_pow_u64(base: u64, exp: u64) -> u64 {
+    let r: u64 = 1u64
+    let i: u64 = 0u64
+    while i < exp {
+        r = r.saturating_mul(base)
+        i += 1u64
+    }
+    r
+}
+
+/// Exact binomial coefficient `C(n, k)` using `u64.saturating_mul` matching `zxcvbn 3.1.2`.
+pub fn n_ck(n: u64, k: u64) -> u64 {
+    if k > n {
+        return 0u64
+    }
+    if k == 0u64 {
+        return 1u64
+    }
+    let r: u64 = 1u64
+    let cur_n: u64 = n
+    let d: u64 = 1u64
+    while d <= k {
+        r = r.saturating_mul(cur_n)
+        r /= d
+        cur_n -= 1u64
+        d += 1u64
+    }
+    r
+}
+
+/// `log10(C(n, k))` matching `zxcvbn 3.1.2`.
+pub fn log10_n_ck(n: u64, k: u64) -> f64 {
+    if k > n {
+        return std.f64.NEG_INFINITY
+    }
+    if k == 0u64 {
+        return 0.0
+    }
+    let kk: u64 = if k < n - k { k } else { n - k }
+    let num: f64 = 0.0
+    let i: u64 = n - kk + 1u64
+    while i <= n {
+        num = num + std.f64.log10(i.to_f64())
+        i += 1u64
+    }
+    let den: f64 = 0.0
+    let j: u64 = 1u64
+    while j <= kk {
+        den = den + std.f64.log10(j.to_f64())
+        j += 1u64
+    }
+    num - den
+}
+
+/// `log10(10^a + 10^b)` without underflow/overflow.
+pub fn log10_sum(a: f64, b: f64) -> f64 {
+    if a == std.f64.NEG_INFINITY {
+        return b
+    }
+    if b == std.f64.NEG_INFINITY {
+        return a
+    }
+    let hi: f64 = if a >= b { a } else { b }
+    let lo: f64 = if a >= b { b } else { a }
+    hi + std.f64.log10(1.0 + std.f64.pow(10.0, lo - hi))
+}
+
+/// Compares two `(guesses, guesses_log10)` pairs, breaking `u64.MAX` ties by `log10`.
+@inline
+pub fn compare_guesses(ga: u64, gla: f64, gb: u64, glb: f64) -> Ordering {
+    if ga < gb {
+        .Less
+    } else if ga > gb {
+        .Greater
+    } else if ga == std.u64.MAX {
+        if gla < glb {
+            .Less
+        } else if gla > glb {
+            .Greater
+        } else {
+            .Equal
+        }
+    } else {
+        .Equal
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pattern variation & guess estimators
+// ---------------------------------------------------------------------------
+
+/// Uppercase variation multiplier for `chars[i..=j]`.
+priv fn uppercase_variations_span(chars: [u32; 100], lower_chars: [u32; 100], i: u64, j: u64) -> u64 {
+    let all_lower: bool = true
+    let eq_lower: bool = true
+    let all_upper: bool = true
+    let upper: u64 = 0u64
+    let lower: u64 = 0u64
+    let k: u64 = i
+    while k <= j {
+        let c: u32 = chars[k]
+        if c != lower_chars[k] {
+            eq_lower = false
+        }
+        let u: bool = is_scalar_upper(c)
+        let l: bool = is_scalar_lower(c)
+        if !l { all_lower = false }
+        if !u { all_upper = false }
+        if u { upper += 1u64 }
+        if l { lower += 1u64 }
+        k += 1u64
+    }
+    if all_lower || eq_lower {
+        return 1u64
+    }
+    if ((is_scalar_upper(chars[i]) || is_scalar_upper(chars[j])) && upper == 1u64) || all_upper {
+        return 2u64
+    }
+    let lim: u64 = if upper < lower { upper } else { lower }
+    let sum: u64 = 0u64
+    let t: u64 = 1u64
+    while t <= lim {
+        sum = sum.saturating_add(n_ck(upper + lower, t))
+        t += 1u64
+    }
+    sum
+}
+
+priv fn uppercase_variations_span_log10(chars: [u32; 100], lower_chars: [u32; 100], i: u64, j: u64) -> f64 {
+    let all_lower: bool = true
+    let eq_lower: bool = true
+    let all_upper: bool = true
+    let upper: u64 = 0u64
+    let lower: u64 = 0u64
+    let k: u64 = i
+    while k <= j {
+        let c: u32 = chars[k]
+        if c != lower_chars[k] {
+            eq_lower = false
+        }
+        let u: bool = is_scalar_upper(c)
+        let l: bool = is_scalar_lower(c)
+        if !l { all_lower = false }
+        if !u { all_upper = false }
+        if u { upper += 1u64 }
+        if l { lower += 1u64 }
+        k += 1u64
+    }
+    if all_lower || eq_lower {
+        return 0.0
+    }
+    if ((is_scalar_upper(chars[i]) || is_scalar_upper(chars[j])) && upper == 1u64) || all_upper {
+        return LOG10_2
+    }
+    let lim: u64 = if upper < lower { upper } else { lower }
+    let acc: f64 = std.f64.NEG_INFINITY
+    let t: u64 = 1u64
+    while t <= lim {
+        acc = log10_sum(acc, log10_n_ck(upper + lower, t))
+        t += 1u64
+    }
+    acc
+}
+
+/// Public uppercase variations helper on `str` (parity with `scoring::uppercase_variations`).
+pub fn uppercase_variations(token: str) -> u64 {
+    if token.len() == 0u64 {
+        return 1u64
+    }
+    let pw: PwBuf = build_pw_buf(token)
+    uppercase_variations_span(pw.chars, pw.lower_chars, 0u64, pw.len - 1u64)
+}
+
+priv fn l33t_variations_span(
+    lower_chars: [u32; 100],
+    i: u64,
+    j: u64,
+    subs: [L33tSub],
+    sub_start: u64,
+    sub_len: u64,
+) -> u64 {
+    if sub_len == 0u64 {
+        return 1u64
+    }
+    let variations: u64 = 1u64
+    let s: u64 = 0u64
+    while s < sub_len {
+        let pair: L33tSub = subs[sub_start + s]
+        let sc: u64 = 0u64
+        let uc: u64 = 0u64
+        let k: u64 = i
+        while k <= j {
+            let c: u32 = lower_chars[k]
+            if c == pair.subbed { sc += 1u64 }
+            if c == pair.unsubbed { uc += 1u64 }
+            k += 1u64
+        }
+        if sc == 0u64 || uc == 0u64 {
+            variations = variations.saturating_mul(2u64)
+        } else {
+            let p: u64 = if uc < sc { uc } else { sc }
+            let poss: u64 = 0u64
+            let t: u64 = 1u64
+            while t <= p {
+                poss = poss.saturating_add(n_ck(uc + sc, t))
+                t += 1u64
+            }
+            variations = variations.saturating_mul(poss)
+        }
+        s += 1u64
+    }
+    variations
+}
+
+priv fn l33t_variations_span_log10(
+    lower_chars: [u32; 100],
+    i: u64,
+    j: u64,
+    subs: [L33tSub],
+    sub_start: u64,
+    sub_len: u64,
+) -> f64 {
+    if sub_len == 0u64 {
+        return 0.0
+    }
+    let total: f64 = 0.0
+    let s: u64 = 0u64
+    while s < sub_len {
+        let pair: L33tSub = subs[sub_start + s]
+        let sc: u64 = 0u64
+        let uc: u64 = 0u64
+        let k: u64 = i
+        while k <= j {
+            let c: u32 = lower_chars[k]
+            if c == pair.subbed { sc += 1u64 }
+            if c == pair.unsubbed { uc += 1u64 }
+            k += 1u64
+        }
+        if sc == 0u64 || uc == 0u64 {
+            total = total + LOG10_2
+        } else {
+            let p: u64 = if uc < sc { uc } else { sc }
+            let poss: f64 = std.f64.NEG_INFINITY
+            let t: u64 = 1u64
+            while t <= p {
+                poss = log10_sum(poss, log10_n_ck(uc + sc, t))
+                t += 1u64
+            }
+            total = total + poss
+        }
+        s += 1u64
+    }
+    total
+}
+
+/// Public l33t variations helper on `(token, subs)`.
+pub fn l33t_variations(token: str, subs: [L33tSub]) -> u64 {
+    if subs.len() == 0u64 || token.len() == 0u64 {
+        return 1u64
+    }
+    let pw: PwBuf = build_pw_buf(token)
+    l33t_variations_span(pw.lower_chars, 0u64, pw.len - 1u64, subs, 0u64, subs.len())
+}
+
+/// Estimates `(guesses, guesses_log10)` for an internal match, caching the result on `m`.
+priv fn estimate_internal_match(
+    mut m: InternalMatch,
+    pw: PwBuf,
+    l33t_subs: [L33tSub],
+    ref_year: i32,
+) -> (u64, f64) {
+    if m.has_cached {
+        return (m.cached_guesses, m.cached_log10)
+    }
+    let mi: u64 = m.i.to_u64()
+    let mj: u64 = m.j.to_u64()
+    let tlen: u64 = mj - mi + 1u64
+    let min_guesses: u64 = if tlen < pw.len {
+        if tlen == 1u64 { MIN_SUBMATCH_GUESSES_SINGLE_CHAR } else { MIN_SUBMATCH_GUESSES_MULTI_CHAR }
+    } else {
+        1u64
+    }
+
+    let raw_g: u64 = 0u64
+    if m.kind == KIND_DICT {
+        let up: u64 = uppercase_variations_span(pw.chars, pw.lower_chars, mi, mj)
+        let l3: u64 = if (m.flags & FLAG_L33T) != 0u8 {
+            l33t_variations_span(pw.lower_chars, mi, mj, l33t_subs, m.sub_start.to_u64(), m.sub_len.to_u64())
+        } else {
+            1u64
+        }
+        let rev_mul: u64 = if (m.flags & FLAG_REVERSED) != 0u8 { 2u64 } else { 1u64 }
+        raw_g = m.aux0.saturating_mul(up).saturating_mul(l3).saturating_mul(rev_mul)
+    } else if m.kind == KIND_SPATIAL {
+        let is_kb: bool = m.sub_kind == GRAPH_QWERTY || m.sub_kind == GRAPH_DVORAK
+        let starts: u64 = if is_kb { KEYBOARD_STARTING_POSITIONS } else { KEYPAD_STARTING_POSITIONS }
+        let degree: u64 = if is_kb { KEYBOARD_AVERAGE_DEGREE } else { KEYPAD_AVERAGE_DEGREE }
+        let turns: u64 = m.aux0
+        let shifted: u64 = m.aux1
+        let g: u64 = 0u64
+        let i: u64 = 2u64
+        while i <= tlen {
+            let pt: u64 = if turns < i - 1u64 { turns } else { i - 1u64 }
+            let j: u64 = 1u64
+            while j <= pt {
+                let term: u64 = n_ck(i - 1u64, j - 1u64)
+                    .saturating_mul(starts)
+                    .saturating_mul(saturating_pow_u64(degree, j))
+                g = g.saturating_add(term)
+                j += 1u64
+            }
+            i += 1u64
+        }
+        if shifted > 0u64 {
+            let unshifted: u64 = tlen - shifted
+            if unshifted == 0u64 {
+                g = g.saturating_mul(2u64)
+            } else {
+                let lim: u64 = if shifted < unshifted { shifted } else { unshifted }
+                let sv: u64 = 0u64
+                let k: u64 = 1u64
+                while k <= lim {
+                    sv = sv.saturating_add(n_ck(shifted + unshifted, k))
+                    k += 1u64
+                }
+                g = g.saturating_mul(sv)
+            }
+        }
+        raw_g = g
+    } else if m.kind == KIND_REPEAT {
+        raw_g = m.aux1.saturating_mul(m.aux0)
+    } else if m.kind == KIND_SEQUENCE {
+        let fc: u32 = pw.chars[mi]
+        let base: u64 = if fc == 97u32
+            || fc == 65u32
+            || fc == 122u32
+            || fc == 90u32
+            || fc == 48u32
+            || fc == 49u32
+            || fc == 57u32
+        {
+            4u64
+        } else if is_ascii_digit_u32(fc) {
+            10u64
+        } else {
+            26u64
+        }
+        if m.flags == 0u8 {
+            base *= 2u64
+        }
+        raw_g = base * tlen
+    } else if m.kind == KIND_REGEX {
+        let diff: i32 = m.sub_start.to_i32() - ref_year
+        let abs_diff: i32 = if diff < 0i32 { -diff } else { diff }
+        let ys: i32 = if abs_diff > MIN_YEAR_SPACE { abs_diff } else { MIN_YEAR_SPACE }
+        raw_g = ys.to_u64()
+    } else if m.kind == KIND_DATE {
+        let diff: i32 = m.sub_start.to_i32() - ref_year
+        let abs_diff: i32 = if diff < 0i32 { -diff } else { diff }
+        let ys: i32 = if abs_diff > MIN_YEAR_SPACE { abs_diff } else { MIN_YEAR_SPACE }
+        let g: u64 = ys.to_u64() * 365u64
+        if m.aux0 != 0u64 {
+            g *= 4u64
+        }
+        raw_g = g
+    } else {
+        // BruteForce
+        let g: u64 = BRUTEFORCE_CARDINALITY
+        let k: u64 = 2u64
+        while k <= tlen {
+            g = g.saturating_mul(BRUTEFORCE_CARDINALITY)
+            k += 1u64
+        }
+        let bf_min: u64 = if tlen == 1u64 {
+            MIN_SUBMATCH_GUESSES_SINGLE_CHAR + 1u64
+        } else {
+            MIN_SUBMATCH_GUESSES_MULTI_CHAR + 1u64
+        }
+        raw_g = if g > bf_min { g } else { bf_min }
+    }
+
+    let final_g: u64 = if raw_g > min_guesses { raw_g } else { min_guesses }
+    let final_log10: f64 = if final_g != std.u64.MAX {
+        std.f64.log10(final_g.to_f64())
+    } else {
+        estimate_internal_match_log10_saturated(m, pw, l33t_subs, ref_year, mi, mj, tlen)
+    }
+
+    m.cached_guesses = final_g
+    m.cached_log10 = final_log10
+    m.has_cached = true
+    (final_g, final_log10)
+}
+
+@cold
+priv fn estimate_internal_match_log10_saturated(
+    m: InternalMatch,
+    pw: PwBuf,
+    l33t_subs: [L33tSub],
+    ref_year: i32,
+    mi: u64,
+    mj: u64,
+    tlen: u64,
+) -> f64 {
+    let min_gl: f64 = if tlen < pw.len {
+        if tlen == 1u64 { LOG10_10 } else { LOG10_50 }
+    } else {
+        0.0
+    }
+    let gl: f64 = if m.kind == KIND_DICT {
+        let rev_l: f64 = if (m.flags & FLAG_REVERSED) != 0u8 { LOG10_2 } else { 0.0 }
+        let l3_l: f64 = if (m.flags & FLAG_L33T) != 0u8 {
+            l33t_variations_span_log10(pw.lower_chars, mi, mj, l33t_subs, m.sub_start.to_u64(), m.sub_len.to_u64())
+        } else {
+            0.0
+        }
+        std.f64.log10(m.aux0.to_f64())
+            + uppercase_variations_span_log10(pw.chars, pw.lower_chars, mi, mj)
+            + l3_l
+            + rev_l
+    } else if m.kind == KIND_SPATIAL {
+        let is_kb: bool = m.sub_kind == GRAPH_QWERTY || m.sub_kind == GRAPH_DVORAK
+        let starts_f: f64 = (if is_kb { KEYBOARD_STARTING_POSITIONS } else { KEYPAD_STARTING_POSITIONS }).to_f64()
+        let deg_f: f64 = (if is_kb { KEYBOARD_AVERAGE_DEGREE } else { KEYPAD_AVERAGE_DEGREE }).to_f64()
+        let log_starts: f64 = std.f64.log10(starts_f)
+        let log_deg: f64 = std.f64.log10(deg_f)
+        let turns: u64 = m.aux0
+        let shifted: u64 = m.aux1
+        let acc: f64 = std.f64.NEG_INFINITY
+        let i: u64 = 2u64
+        while i <= tlen {
+            let pt: u64 = if turns < i - 1u64 { turns } else { i - 1u64 }
+            let j: u64 = 1u64
+            while j <= pt {
+                acc = log10_sum(acc, log10_n_ck(i - 1u64, j - 1u64) + log_starts + j.to_f64() * log_deg)
+                j += 1u64
+            }
+            i += 1u64
+        }
+        if shifted > 0u64 {
+            let unshifted: u64 = tlen - shifted
+            if unshifted == 0u64 {
+                acc = acc + LOG10_2
+            } else {
+                let lim: u64 = if shifted < unshifted { shifted } else { unshifted }
+                let s_acc: f64 = std.f64.NEG_INFINITY
+                let k: u64 = 1u64
+                while k <= lim {
+                    s_acc = log10_sum(s_acc, log10_n_ck(shifted + unshifted, k))
+                    k += 1u64
+                }
+                acc = acc + s_acc
+            }
+        }
+        acc
+    } else if m.kind == KIND_REPEAT {
+        let base_gl: f64 = if m.aux1 == std.u64.MAX {
+            m.aux_f64
+        } else {
+            std.f64.log10(m.aux1.to_f64())
+        }
+        base_gl + std.f64.log10(m.aux0.to_f64())
+    } else if m.kind == KIND_BRUTEFORCE {
+        if tlen == 1u64 { LOG10_11 } else { tlen.to_f64() }
+    } else if m.kind == KIND_DATE {
+        let diff: i32 = m.sub_start.to_i32() - ref_year
+        let abs_diff: i32 = if diff < 0i32 { -diff } else { diff }
+        let ys: i32 = if abs_diff > MIN_YEAR_SPACE { abs_diff } else { MIN_YEAR_SPACE }
+        std.f64.log10(ys.to_f64()) + LOG10_365 + (if m.aux0 != 0u64 { LOG10_4 } else { 0.0 })
+    } else {
+        std.f64.log10(std.u64.MAX.to_f64())
+    }
+    if gl > min_gl { gl } else { min_gl }
+}
+
+/// Public standalone guess estimator for any [[MatchPattern]] + `token` (supports all 6
+/// `CHAR_CLASS_BASES` for `RegexPattern` in addition to `"recent_year"`).
+pub fn estimate_pattern_guesses(pattern: MatchPattern, token: str, ref_year: i32) -> u64 {
+    let tlen: u64 = std.text.char_count(token)
+    match pattern {
+        .Dictionary(p) => {
+            let up: u64 = uppercase_variations(token)
+            let l3: u64 = if p.l33t { l33t_variations(token, p.sub.view_of()) } else { 1u64 }
+            p.rank
+                .saturating_mul(up)
+                .saturating_mul(l3)
+                .saturating_mul(if p.reversed { 2u64 } else { 1u64 })
+        },
+        .Spatial(p) => {
+            let is_kb: bool = p.graph == "qwerty" || p.graph == "dvorak"
+            let starts: u64 = if is_kb { KEYBOARD_STARTING_POSITIONS } else { KEYPAD_STARTING_POSITIONS }
+            let degree: u64 = if is_kb { KEYBOARD_AVERAGE_DEGREE } else { KEYPAD_AVERAGE_DEGREE }
+            let g: u64 = 0u64
+            let i: u64 = 2u64
+            while i <= tlen {
+                let pt: u64 = if p.turns < i - 1u64 { p.turns } else { i - 1u64 }
+                let j: u64 = 1u64
+                while j <= pt {
+                    g = g.saturating_add(
+                        n_ck(i - 1u64, j - 1u64)
+                            .saturating_mul(starts)
+                            .saturating_mul(saturating_pow_u64(degree, j)),
+                    )
+                    j += 1u64
+                }
+                i += 1u64
+            }
+            if p.shifted_count > 0u64 {
+                let unshifted: u64 = tlen - p.shifted_count
+                if unshifted == 0u64 {
+                    g = g.saturating_mul(2u64)
+                } else {
+                    let lim: u64 = if p.shifted_count < unshifted { p.shifted_count } else { unshifted }
+                    let sv: u64 = 0u64
+                    let k: u64 = 1u64
+                    while k <= lim {
+                        sv = sv.saturating_add(n_ck(p.shifted_count + unshifted, k))
+                        k += 1u64
+                    }
+                    g = g.saturating_mul(sv)
+                }
+            }
+            g
+        },
+        .Repeat(p) => p.base_guesses.saturating_mul(p.repeat_count),
+        .Sequence(p) => {
+            if token.len() == 0u64 {
+                return 0u64
+            }
+            let fc: u32 = std.text.decode_char(token, 0u64).c
+            let base: u64 = if fc == 97u32
+                || fc == 65u32
+                || fc == 122u32
+                || fc == 90u32
+                || fc == 48u32
+                || fc == 49u32
+                || fc == 57u32
+            {
+                4u64
+            } else if is_ascii_digit_u32(fc) {
+                10u64
+            } else {
+                26u64
+            }
+            if !p.ascending { base *= 2u64 }
+            base * tlen
+        },
+        .Regex(p) => {
+            if p.regex_name == "alpha_lower" || p.regex_name == "alpha_upper" {
+                saturating_pow_u64(26u64, tlen)
+            } else if p.regex_name == "alpha" {
+                saturating_pow_u64(52u64, tlen)
+            } else if p.regex_name == "alphanumeric" {
+                saturating_pow_u64(62u64, tlen)
+            } else if p.regex_name == "digits" {
+                saturating_pow_u64(10u64, tlen)
+            } else if p.regex_name == "symbols" {
+                saturating_pow_u64(33u64, tlen)
+            } else if p.regex_name == "recent_year" && p.regex_match.len() > 0u64 {
+                let y: i64 = std.num.parse_i64(p.regex_match[0u64]) ?? ref_year.to_i64()
+                let diff: i32 = y.to_i32() - ref_year
+                let abs_diff: i32 = if diff < 0i32 { -diff } else { diff }
+                let ys: i32 = if abs_diff > MIN_YEAR_SPACE { abs_diff } else { MIN_YEAR_SPACE }
+                ys.to_u64()
+            } else {
+                0u64
+            }
+        },
+        .Date(p) => {
+            let diff: i32 = p.year - ref_year
+            let abs_diff: i32 = if diff < 0i32 { -diff } else { diff }
+            let ys: i32 = if abs_diff > MIN_YEAR_SPACE { abs_diff } else { MIN_YEAR_SPACE }
+            let g: u64 = ys.to_u64() * 365u64
+            if p.separator.len() > 0u64 { g *= 4u64 }
+            g
+        },
+        .BruteForce => {
+            let g: u64 = saturating_pow_u64(BRUTEFORCE_CARDINALITY, tlen)
+            let bf_min: u64 = if tlen == 1u64 {
+                MIN_SUBMATCH_GUESSES_SINGLE_CHAR + 1u64
+            } else {
+                MIN_SUBMATCH_GUESSES_MULTI_CHAR + 1u64
+            }
+            if g > bf_min { g } else { bf_min }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Optimal-path DP (`most_guessable_match_sequence`)
+// ---------------------------------------------------------------------------
+
+priv fn dp_update(
+    k: u64,
+    seq_len: u64,
+    is_bf: bool,
+    bf_i: u16,
+    match_idx: u32,
+    pi0: u64,
+    pi0_log10: f64,
+    has_prev: bool,
+    prev_pi: u64,
+    prev_pi_log10: f64,
+    exclude_additive: bool,
+    mut opt_head: [u32; 100],
+    mut nodes: Vec<DpNode>,
+) {
+    let pi: u64 = if has_prev { pi0.saturating_mul(prev_pi) } else { pi0 }
+    let pi_log10: f64 = if has_prev { pi0_log10 + prev_pi_log10 } else { pi0_log10 }
+
+    let guesses: u64 = factorial(seq_len).saturating_mul(pi)
+    let guesses_log10: f64 = log10_factorial(seq_len) + pi_log10
+    if !exclude_additive {
+        let additive: u64 = if seq_len == 1u64 {
+            1u64
+        } else {
+            let acc: u64 = MIN_GUESSES_BEFORE_GROWING_SEQUENCE
+            let t: u64 = 2u64
+            while t < seq_len {
+                acc = acc.saturating_mul(MIN_GUESSES_BEFORE_GROWING_SEQUENCE)
+                t += 1u64
+            }
+            acc
+        }
+        guesses = guesses.saturating_add(additive)
+        let add_log10: f64 = if seq_len == 1u64 {
+            0.0
+        } else {
+            (seq_len - 1u64).to_f64() * LOG10_10000
+        }
+        guesses_log10 = log10_sum(guesses_log10, add_log10)
+    }
+
+    // Check competing sequences covering prefix k with competing_l <= seq_len.
+    // Because opt_head[k] is kept sorted in ascending seq_len order, we also locate
+    // the exact insertion/update position in the same pass!
+    let target_l: u16 = seq_len.to_u16()
+    let prev_ptr: u32 = DP_NONE
+    let cur_ptr: u32 = opt_head[k]
+    while cur_ptr != DP_NONE {
+        let node: DpNode = nodes[cur_ptr.to_u64()]
+        if node.seq_len > target_l {
+            break
+        }
+        if compare_guesses(node.g, node.g_log10, guesses, guesses_log10) != .Greater {
+            return
+        }
+        if node.seq_len == target_l {
+            // Strictly better than existing entry of same seq_len: overwrite in place
+            nodes[cur_ptr.to_u64()] = DpNode {
+                seq_len: target_l,
+                is_bf: is_bf,
+                bf_i: bf_i,
+                match_idx: match_idx,
+                pi: pi,
+                pi_log10: pi_log10,
+                g: guesses,
+                g_log10: guesses_log10,
+                next: node.next,
+            }
+            return
+        }
+        prev_ptr = cur_ptr
+        cur_ptr = node.next
+    }
+
+    // Insert new DpNode before cur_ptr
+    let new_idx: u32 = nodes.len().to_u32()
+    nodes.push(DpNode {
+        seq_len: target_l,
+        is_bf: is_bf,
+        bf_i: bf_i,
+        match_idx: match_idx,
+        pi: pi,
+        pi_log10: pi_log10,
+        g: guesses,
+        g_log10: guesses_log10,
+        next: cur_ptr,
+    })
+    if prev_ptr == DP_NONE {
+        opt_head[k] = new_idx
+    } else {
+        nodes[prev_ptr.to_u64()].next = new_idx
+    }
+}
+
+priv fn make_bf_internal(i: u64, j: u64) -> InternalMatch {
+    InternalMatch {
+        i: i.to_u16(),
+        j: j.to_u16(),
+        kind: KIND_BRUTEFORCE,
+        sub_kind: 0u8,
+        flags: 0u8,
+        sub_len: 0u8,
+        sub_start: 0u32,
+        aux0: 0u64,
+        aux1: 0u64,
+        aux_f64: 0.0,
+        cached_guesses: 0u64,
+        cached_log10: 0.0,
+        has_cached: false,
+    }
+}
+
+priv fn score_pw_buf(
+    pw: PwBuf,
+    user_inputs: [UserInputEntry],
+    ref_year: i32,
+    exclude_additive: bool,
+) -> DpResult {
+    let pool: MatchPool = omnimatch_internal(pw, user_inputs, ref_year)
+    run_dp_on_pool(pw, move pool, ref_year, exclude_additive)
+}
+
+priv fn run_dp_on_pool(
+    pw: PwBuf,
+    move pool: MatchPool,
+    ref_year: i32,
+    exclude_additive: bool,
+) -> DpResult {
+    let n: u64 = pw.len
+    if n == 0u64 {
+        return DpResult {
+            guesses: 1u64,
+            guesses_log10: 0.0,
+            pool: move pool,
+            winners: Vec.new<InternalMatch>(),
+        }
+    }
+
+    // Partition pool.matches by ending index j into sorted-by-i linked lists
+    let m_count: u64 = pool.matches.len()
+    let by_j_head: [u32; 100] = [DP_NONE; 100]
+    let by_j_next: Vec<u32> = Vec.filled<u32>(m_count, DP_NONE)
+    let m_idx: u64 = 0u64
+    while m_idx < m_count {
+        let cur: InternalMatch = pool.matches[m_idx]
+        let j_pos: u64 = cur.j.to_u64()
+        // Insert into by_j_head[j_pos] sorted ascending by `i` (stable: `<=` skips past equal `i`)
+        let prev: u32 = DP_NONE
+        let ptr: u32 = by_j_head[j_pos]
+        while ptr != DP_NONE {
+            if pool.matches[ptr.to_u64()].i > cur.i {
+                break
+            }
+            prev = ptr
+            ptr = by_j_next[ptr.to_u64()]
+        }
+        by_j_next[m_idx] = ptr
+        if prev == DP_NONE {
+            by_j_head[j_pos] = m_idx.to_u32()
+        } else {
+            by_j_next[prev.to_u64()] = m_idx.to_u32()
+        }
+        m_idx += 1u64
+    }
+
+    let opt_head: [u32; 100] = [DP_NONE; 100]
+    let nodes: Vec<DpNode> = Vec.with_capacity<DpNode>(n * 4u64 + 16u64)
+
+    let k: u64 = 0u64
+    while k < n {
+        // 1. Evaluate all non-bruteforce matches ending at k
+        let ptr: u32 = by_j_head[k]
+        while ptr != DP_NONE {
+            let idx: u64 = ptr.to_u64()
+            let m: InternalMatch = pool.matches[idx]
+            let (pi0, pi0_l): (u64, f64) = estimate_internal_match(mut m, pw, pool.l33t_subs.view_of(), ref_year)
+            pool.matches[idx] = m
+            let mi: u64 = m.i.to_u64()
+            if mi > 0u64 {
+                let p_node: u32 = opt_head[mi - 1u64]
+                while p_node != DP_NONE {
+                    let pn: DpNode = nodes[p_node.to_u64()]
+                    dp_update(
+                        k,
+                        pn.seq_len.to_u64() + 1u64,
+                        false,
+                        0u16,
+                        ptr,
+                        pi0,
+                        pi0_l,
+                        true,
+                        pn.pi,
+                        pn.pi_log10,
+                        exclude_additive,
+                        mut opt_head,
+                        mut nodes,
+                    )
+                    p_node = pn.next
+                }
+            } else {
+                dp_update(
+                    k,
+                    1u64,
+                    false,
+                    0u16,
+                    ptr,
+                    pi0,
+                    pi0_l,
+                    false,
+                    0u64,
+                    0.0,
+                    exclude_additive,
+                    mut opt_head,
+                    mut nodes,
+                )
+            }
+            ptr = by_j_next[idx]
+        }
+
+        // 2. bruteforce_update(k)
+        let bf0: InternalMatch = make_bf_internal(0u64, k)
+        let (bf0_pi, bf0_l): (u64, f64) = estimate_internal_match(mut bf0, pw, pool.l33t_subs.view_of(), ref_year)
+        dp_update(
+            k,
+            1u64,
+            true,
+            0u16,
+            BF_MATCH_IDX,
+            bf0_pi,
+            bf0_l,
+            false,
+            0u64,
+            0.0,
+            exclude_additive,
+            mut opt_head,
+            mut nodes,
+        )
+
+        let bi: u64 = 1u64
+        while bi <= k {
+            let bfm: InternalMatch = make_bf_internal(bi, k)
+            let (bf_pi, bf_l): (u64, f64) = estimate_internal_match(mut bfm, pw, pool.l33t_subs.view_of(), ref_year)
+            let p_node: u32 = opt_head[bi - 1u64]
+            while p_node != DP_NONE {
+                let pn: DpNode = nodes[p_node.to_u64()]
+                if !pn.is_bf {
+                    dp_update(
+                        k,
+                        pn.seq_len.to_u64() + 1u64,
+                        true,
+                        bi.to_u16(),
+                        BF_MATCH_IDX,
+                        bf_pi,
+                        bf_l,
+                        true,
+                        pn.pi,
+                        pn.pi_log10,
+                        exclude_additive,
+                        mut opt_head,
+                        mut nodes,
+                    )
+                }
+                p_node = pn.next
+            }
+            bi += 1u64
+        }
+        k += 1u64
+    }
+
+    // 3. Unwind optimal match sequence from k = n - 1
+    let best_ptr: u32 = DP_NONE
+    let best_g: u64 = 0u64
+    let best_gl: f64 = 0.0
+    let scan: u32 = opt_head[n - 1u64]
+    while scan != DP_NONE {
+        let sn: DpNode = nodes[scan.to_u64()]
+        if best_ptr == DP_NONE || compare_guesses(sn.g, sn.g_log10, best_g, best_gl) == .Less {
+            best_ptr = scan
+            best_g = sn.g
+            best_gl = sn.g_log10
+        }
+        scan = sn.next
+    }
+
+    let rev_winners: Vec<InternalMatch> = Vec.with_capacity<InternalMatch>(8u64)
+    let cur_k: u64 = n - 1u64
+    let cur_l: u16 = nodes[best_ptr.to_u64()].seq_len
+    while true {
+        // Find node in opt_head[cur_k] with seq_len == cur_l
+        let p: u32 = opt_head[cur_k]
+        let chosen: DpNode = nodes[p.to_u64()]
+        while p != DP_NONE {
+            let nd: DpNode = nodes[p.to_u64()]
+            if nd.seq_len == cur_l {
+                chosen = nd
+                break
+            }
+            p = nd.next
+        }
+        let wm: InternalMatch = if chosen.is_bf {
+            let bf: InternalMatch = make_bf_internal(chosen.bf_i.to_u64(), cur_k)
+            let _ = estimate_internal_match(mut bf, pw, pool.l33t_subs.view_of(), ref_year)
+            bf
+        } else {
+            pool.matches[chosen.match_idx.to_u64()]
+        }
+        rev_winners.push(wm)
+        if wm.i == 0u16 {
+            break
+        }
+        cur_k = wm.i.to_u64() - 1u64
+        cur_l -= 1u16
+    }
+
+    let w_len: u64 = rev_winners.len()
+    let winners: Vec<InternalMatch> = Vec.with_capacity<InternalMatch>(w_len)
+    let wi: u64 = w_len
+    while wi > 0u64 {
+        wi -= 1u64
+        winners.push(rev_winners[wi])
+    }
+
+    let final_log10: f64 = if best_g != std.u64.MAX {
+        std.f64.log10(best_g.to_f64())
+    } else {
+        best_gl
+    }
+
+    DpResult {
+        guesses: best_g,
+        guesses_log10: final_log10,
+        pool: move pool,
+        winners: move winners,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Materialization of winning InternalMatch -> public Match
+// ---------------------------------------------------------------------------
+
+priv fn materialize_match(
+    pw: PwBuf,
+    m: InternalMatch,
+    l33t_subs: [L33tSub],
+    user_inputs: [UserInputEntry],
+    ref_year: i32,
+    include_guesses: bool,
+) -> Match {
+    let mi: u64 = m.i.to_u64()
+    let mj: u64 = m.j.to_u64()
+    let token: str = scalars_to_str(pw.chars, mi, mj + 1u64)
+    let guesses_opt: Option<u64> = if include_guesses && m.has_cached {
+        .Some(m.cached_guesses)
+    } else {
+        .None
+    }
+
+    let pattern: MatchPattern = if m.kind == KIND_DICT {
+        let is_rev: bool = (m.flags & FLAG_REVERSED) != 0u8
+        let is_l33t: bool = (m.flags & FLAG_L33T) != 0u8
+        let subs_vec: Vec<L33tSub> = Vec.new<L33tSub>()
+        let sub_disp: Option<str> = .None
+        let matched_word: str = if is_rev {
+            scalars_rev_to_str(pw.lower_chars, mi, mj + 1u64)
+        } else if is_l33t {
+            let sn: u64 = m.sub_len.to_u64()
+            let sstart: u64 = m.sub_start.to_u64()
+            let disp: str = ""
+            let s: u64 = 0u64
+            while s < sn {
+                let pair: L33tSub = l33t_subs[sstart + s]
+                subs_vec.push(pair)
+                if s > 0u64 {
+                    disp.push(", ")
+                }
+                disp.push_scalar(pair.subbed)
+                disp.push(" -> ")
+                disp.push_scalar(pair.unsubbed)
+                s += 1u64
+            }
+            sub_disp = .Some(move disp)
+            let mw: str = ""
+            let k: u64 = mi
+            while k <= mj {
+                let orig: u32 = pw.chars[k]
+                let mapped: u32 = pw.lower_chars[k]
+                let ss: u64 = 0u64
+                while ss < sn {
+                    let pair: L33tSub = l33t_subs[sstart + ss]
+                    if orig == pair.subbed {
+                        mapped = pair.unsubbed
+                        break
+                    }
+                    ss += 1u64
+                }
+                mw.push_scalar(mapped)
+                k += 1u64
+            }
+            mw
+        } else {
+            scalars_to_str(pw.lower_chars, mi, mj + 1u64)
+        }
+
+        let up_v: u64 = if include_guesses {
+            uppercase_variations_span(pw.chars, pw.lower_chars, mi, mj)
+        } else {
+            0u64
+        }
+        let l3_v: u64 = if include_guesses {
+            if is_l33t {
+                l33t_variations_span(pw.lower_chars, mi, mj, l33t_subs, m.sub_start.to_u64(), m.sub_len.to_u64())
+            } else {
+                1u64
+            }
+        } else {
+            0u64
+        }
+        let base_g: u64 = if include_guesses { m.aux0 } else { 0u64 }
+
+        .Dictionary(DictionaryPattern {
+            matched_word: move matched_word,
+            rank: m.aux0,
+            dictionary_name: u8_to_dict_type(m.sub_kind),
+            reversed: is_rev,
+            l33t: is_l33t,
+            sub: move subs_vec,
+            sub_display: move sub_disp,
+            uppercase_variations: up_v,
+            l33t_variations: l3_v,
+            base_guesses: base_g,
+        })
+    } else if m.kind == KIND_SPATIAL {
+        .Spatial(SpatialPattern {
+            graph: graph_name(m.sub_kind),
+            turns: m.aux0,
+            shifted_count: m.aux1,
+        })
+    } else if m.kind == KIND_REPEAT {
+        let base_len: u64 = m.sub_start.to_u64()
+        let base_tok: str = scalars_to_str(pw.chars, mi, mi + base_len)
+        let base_pw: PwBuf = build_sub_pw_buf(pw, mi, base_len)
+        let base_dp: DpResult = score_pw_buf(base_pw, user_inputs, ref_year, false)
+        let base_seq: Vec<Match> = Vec.with_capacity<Match>(base_dp.winners.len())
+        let bi: u64 = 0u64
+        while bi < base_dp.winners.len() {
+            base_seq.push(materialize_match(
+                base_pw,
+                base_dp.winners[bi],
+                base_dp.pool.l33t_subs.view_of(),
+                user_inputs,
+                ref_year,
+                true,
+            ))
+            bi += 1u64
+        }
+        .Repeat(RepeatPattern {
+            base_token: move base_tok,
+            base_matches: move base_seq,
+            base_guesses: m.aux1,
+            repeat_count: m.aux0,
+        })
+    } else if m.kind == KIND_SEQUENCE {
+        let sname: str = if m.sub_kind == SEQ_LOWER {
+            "lower"
+        } else if m.sub_kind == SEQ_UPPER {
+            "upper"
+        } else if m.sub_kind == SEQ_DIGITS {
+            "digits"
+        } else {
+            "unicode"
+        }
+        let sspace: u8 = if m.sub_kind == SEQ_DIGITS { 10u8 } else { 26u8 }
+        .Sequence(SequencePattern {
+            sequence_name: move sname,
+            sequence_space: sspace,
+            ascending: m.flags != 0u8,
+        })
+    } else if m.kind == KIND_REGEX {
+        let rm: Vec<str> = Vec.with_capacity<str>(1u64)
+        rm.push(token.clone())
+        .Regex(RegexPattern {
+            regex_name: "recent_year",
+            regex_match: move rm,
+        })
+    } else if m.kind == KIND_DATE {
+        let sep_s: str = ""
+        if m.aux0 != 0u64 {
+            sep_s.push_scalar(m.aux0.to_u32())
+        }
+        let month: i8 = ((m.aux1 >> 8u64) & 0xFFu64).to_u8().to_i8()
+        let day: i8 = (m.aux1 & 0xFFu64).to_u8().to_i8()
+        .Date(DatePattern {
+            separator: move sep_s,
+            year: m.sub_start.to_i32(),
+            month: month,
+            day: day,
+        })
+    } else {
+        .BruteForce
+    }
+
+    Match {
+        i: mi,
+        j: mj,
+        token: move token,
+        pattern: move pattern,
+        guesses: guesses_opt,
+    }
+}

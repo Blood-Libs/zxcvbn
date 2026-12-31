@@ -1,0 +1,15 @@
+/// Pure Blood password strength estimator with full semantic parity against
+/// `zxcvbn 3.1.2` (`shssoichiro/zxcvbn-rs` / Dropbox `zxcvbn`, MIT):
+/// all 6 official frequency dictionaries (93,855 words in compact zero-alloc
+/// static tables with O(1) prefix rejection), `user_inputs`, all 8 matcher passes
+/// (`dictionary`, `reverse_dictionary`, `l33t`, `spatial` across QWERTY/DVORAK/
+/// keypad/mac_keypad, `repeat`, `sequence`, `regex`/`recent_year`, `date`),
+/// exact optimal-path DP with unsaturated `guesses_log10`, crack-time estimates,
+/// and verbal feedback. Zero capabilities (`caps: []`), zero `unsafe`, zero
+/// external dependencies, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "zxcvbn"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

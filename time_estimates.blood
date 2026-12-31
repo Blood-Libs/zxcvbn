@@ -1,0 +1,152 @@
+/// Crack-time scenarios, score thresholds, and human-readable display formatting
+/// with exact parity against `zxcvbn 3.1.2` (`src/time_estimates.rs`).
+namespace zxcvbn
+
+/// Score threshold delta (`5`) matching `zxcvbn 3.1.2`.
+priv const SCORE_DELTA: u64 = 5u64
+
+priv const MINUTE_SECS: u64 = 60u64
+priv const HOUR_SECS: u64 = 3_600u64
+priv const DAY_SECS: u64 = 86_400u64
+priv const MONTH_SECS: u64 = 2_678_400u64
+priv const YEAR_SECS: u64 = 32_140_800u64
+priv const CENTURY_SECS: u64 = 3_214_080_000u64
+
+/// Maps an estimated guess count to a `Score` in `0..=4`.
+@inline
+pub fn calculate_score(guesses: u64) -> Score {
+    if guesses < 1_000u64 + SCORE_DELTA {
+        .Zero
+    } else if guesses < 1_000_000u64 + SCORE_DELTA {
+        .One
+    } else if guesses < 100_000_000u64 + SCORE_DELTA {
+        .Two
+    } else if guesses < 10_000_000_000u64 + SCORE_DELTA {
+        .Three
+    } else {
+        .Four
+    }
+}
+
+/// Constructs [[CrackTimes]] from an integer guess count.
+@inline
+pub fn CrackTimes.new(guesses: u64) -> CrackTimes {
+    let gl: f64 = if guesses == 0u64 {
+        std.f64.NEG_INFINITY
+    } else {
+        std.f64.log10(guesses.to_f64())
+    }
+    CrackTimes {
+        guesses_val: guesses,
+        guesses_log10_val: gl,
+    }
+}
+
+/// Constructs [[CrackTimes]] preserving an unsaturated `guesses_log10` value.
+@inline
+pub fn CrackTimes.new_with_log10(guesses: u64, guesses_log10: f64) -> CrackTimes {
+    CrackTimes {
+        guesses_val: guesses,
+        guesses_log10_val: guesses_log10,
+    }
+}
+
+/// Returns the integer guess count backing these crack-time estimates.
+@inline(always)
+pub fn CrackTimes.guesses(ct: CrackTimes) -> u64 {
+    ct.guesses_val
+}
+
+/// Returns the unsaturated `log10(guesses)` backing these crack-time estimates.
+@inline(always)
+pub fn CrackTimes.guesses_log10(ct: CrackTimes) -> f64 {
+    ct.guesses_log10_val
+}
+
+/// Online attack on a rate-limited service (`100` guesses / hour = `36` seconds / guess).
+pub fn CrackTimes.online_throttling_100_per_hour(ct: CrackTimes) -> CrackTimeSeconds {
+    if ct.guesses_val == std.u64.MAX {
+        .Float(std.f64.pow(10.0, ct.guesses_log10_val + std.f64.log10(36.0)))
+    } else {
+        .Integer(ct.guesses_val.saturating_mul(36u64))
+    }
+}
+
+/// Online attack on a service without rate limiting (`10` guesses / second).
+pub fn CrackTimes.online_no_throttling_10_per_second(ct: CrackTimes) -> CrackTimeSeconds {
+    if ct.guesses_val == std.u64.MAX {
+        .Float(std.f64.pow(10.0, ct.guesses_log10_val - 1.0))
+    } else {
+        .Float(ct.guesses_val.to_f64() / 10.0)
+    }
+}
+
+/// Offline attack against slow salted hashing (`1e4` guesses / second: bcrypt/scrypt/PBKDF2).
+pub fn CrackTimes.offline_slow_hashing_1e4_per_second(ct: CrackTimes) -> CrackTimeSeconds {
+    if ct.guesses_val == std.u64.MAX {
+        .Float(std.f64.pow(10.0, ct.guesses_log10_val - 4.0))
+    } else {
+        .Float(ct.guesses_val.to_f64() / 10_000.0)
+    }
+}
+
+/// Offline attack against fast salted hashing (`1e10` guesses / second: SHA-256/SHA-1/MD5).
+pub fn CrackTimes.offline_fast_hashing_1e10_per_second(ct: CrackTimes) -> CrackTimeSeconds {
+    if ct.guesses_val == std.u64.MAX {
+        .Float(std.f64.pow(10.0, ct.guesses_log10_val - 10.0))
+    } else {
+        .Float(ct.guesses_val.to_f64() / 10_000_000_000.0)
+    }
+}
+
+/// Extracts the integer second count (truncating floats toward zero, saturating at `u64.MAX`).
+@inline
+pub fn CrackTimeSeconds.as_secs_u64(s: CrackTimeSeconds) -> u64 {
+    match s {
+        .Integer(i) => i,
+        .Float(f) => if f <= 0.0 || f.is_nan() { 0u64 } else { f.to_u64() },
+    }
+}
+
+/// Formats a [[CrackTimeSeconds]] as human-readable text matching `zxcvbn 3.1.2`
+/// (`"less than a second"`, `"5 hours"`, `"59 seconds"`, `"centuries"`, etc.).
+pub fn CrackTimeSeconds.to_display_str(s: CrackTimeSeconds) -> str {
+    let seconds: u64 = s.as_secs_u64()
+    if seconds < 1u64 {
+        return "less than a second"
+    }
+    if seconds < MINUTE_SECS {
+        let base: u64 = seconds
+        return if base > 1u64 { "$base seconds" } else { "$base second" }
+    }
+    if seconds < HOUR_SECS {
+        let base: u64 = seconds / MINUTE_SECS
+        return if base > 1u64 { "$base minutes" } else { "$base minute" }
+    }
+    if seconds < DAY_SECS {
+        let base: u64 = seconds / HOUR_SECS
+        return if base > 1u64 { "$base hours" } else { "$base hour" }
+    }
+    if seconds < MONTH_SECS {
+        let base: u64 = seconds / DAY_SECS
+        return if base > 1u64 { "$base days" } else { "$base day" }
+    }
+    if seconds < YEAR_SECS {
+        let base: u64 = seconds / MONTH_SECS
+        return if base > 1u64 { "$base months" } else { "$base month" }
+    }
+    if seconds < CENTURY_SECS {
+        let base: u64 = seconds / YEAR_SECS
+        return if base > 1u64 { "$base years" } else { "$base year" }
+    }
+    "centuries"
+}
+
+/// Computes `(CrackTimes, Score)` from `(guesses, guesses_log10)`.
+@inline
+pub fn estimate_attack_times(guesses: u64, guesses_log10: f64) -> (CrackTimes, Score) {
+    (
+        CrackTimes.new_with_log10(guesses, guesses_log10),
+        calculate_score(guesses),
+    )
+}

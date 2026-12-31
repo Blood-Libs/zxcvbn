@@ -1,0 +1,159 @@
+/// Public entry points for `zxcvbn`:
+/// - [[zxcvbn]] / [[zxcvbn_with_reference_year]] / [[zxcvbn_bytes]]: full [[Entropy]]
+///   (score, guesses, unsaturated `guesses_log10`, 4 crack-time scenarios, optimal match
+///   sequence, and verbal feedback).
+/// - [[estimate_score]] / [[estimate_score_bytes]]: fast lightweight [[ScoreSummary]]
+///   without materializing full match tokens, sub-match trees, or feedback text.
+/// - [[score_only]] / [[score_only_bytes]]: fast `Score` (`0..=4`) helper.
+namespace zxcvbn
+
+priv fn eval_pw_buf_full(pw: PwBuf, user_inputs: [str], ref_year: i32) -> Entropy {
+    if pw.len == 0u64 {
+        let empty_seq: Vec<Match> = Vec.new<Match>()
+        let fb: Option<Feedback> = get_feedback(.Zero, empty_seq.view_of())
+        return Entropy {
+            guesses_val: 0u64,
+            guesses_log10_val: std.f64.NEG_INFINITY,
+            crack_times_val: CrackTimes.new(0u64),
+            score_val: .Zero,
+            feedback_val: move fb,
+            sequence_val: move empty_seq,
+        }
+    }
+
+    let ui: Vec<UserInputEntry> = sanitize_user_inputs(user_inputs)
+    let dp: DpResult = score_pw_buf(pw, ui.view_of(), ref_year, false)
+    let (crack_times, score): (CrackTimes, Score) =
+        estimate_attack_times(dp.guesses, dp.guesses_log10)
+
+    let seq: Vec<Match> = Vec.with_capacity<Match>(dp.winners.len())
+    let k: u64 = 0u64
+    while k < dp.winners.len() {
+        seq.push(materialize_match(
+            pw,
+            dp.winners[k],
+            dp.pool.l33t_subs.view_of(),
+            ui.view_of(),
+            ref_year,
+            true,
+        ))
+        k += 1u64
+    }
+    let fb: Option<Feedback> = get_feedback(score, seq.view_of())
+
+    Entropy {
+        guesses_val: dp.guesses,
+        guesses_log10_val: dp.guesses_log10,
+        crack_times_val: crack_times,
+        score_val: score,
+        feedback_val: move fb,
+        sequence_val: move seq,
+    }
+}
+
+/// Evaluates password strength using `ref_year` for calendar date and recent-year estimates.
+/// Pure and 100% deterministic (`caps: []`, zero clock syscalls).
+pub fn zxcvbn_with_reference_year(password: str, user_inputs: [str], ref_year: i32) -> Entropy {
+    if password.len() == 0u64 {
+        let empty_seq: Vec<Match> = Vec.new<Match>()
+        let fb: Option<Feedback> = get_feedback(.Zero, empty_seq.view_of())
+        return Entropy {
+            guesses_val: 0u64,
+            guesses_log10_val: std.f64.NEG_INFINITY,
+            crack_times_val: CrackTimes.new(0u64),
+            score_val: .Zero,
+            feedback_val: move fb,
+            sequence_val: move empty_seq,
+        }
+    }
+    let pw: PwBuf = build_pw_buf(password)
+    eval_pw_buf_full(pw, user_inputs, ref_year)
+}
+
+/// Evaluates password strength with full semantic parity against `zxcvbn 3.1.2`,
+/// using [[DEFAULT_REFERENCE_YEAR]].
+@inline
+pub fn zxcvbn(password: str, user_inputs: [str]) -> Entropy {
+    zxcvbn_with_reference_year(password, user_inputs, DEFAULT_REFERENCE_YEAR)
+}
+
+/// Evaluates password strength from raw UTF-8 bytes (fails `std.Malformed` on invalid UTF-8)
+/// without heap-copying the input string.
+pub fn zxcvbn_bytes(password: [u8], user_inputs: [str]) -> Entropy fails { std.Malformed } {
+    let pw: PwBuf = build_pw_buf_bytes(password)?
+    eval_pw_buf_full(pw, user_inputs, DEFAULT_REFERENCE_YEAR)
+}
+
+/// Evaluates password strength from raw UTF-8 bytes with explicit `ref_year`.
+pub fn zxcvbn_bytes_with_reference_year(
+    password: [u8],
+    user_inputs: [str],
+    ref_year: i32,
+) -> Entropy fails { std.Malformed } {
+    let pw: PwBuf = build_pw_buf_bytes(password)?
+    eval_pw_buf_full(pw, user_inputs, ref_year)
+}
+
+priv fn eval_pw_buf_summary(pw: PwBuf, user_inputs: [str], ref_year: i32) -> ScoreSummary {
+    if pw.len == 0u64 {
+        return ScoreSummary {
+            guesses: 0u64,
+            guesses_log10: std.f64.NEG_INFINITY,
+            score: .Zero,
+            crack_times: CrackTimes.new(0u64),
+        }
+    }
+    let ui: Vec<UserInputEntry> = sanitize_user_inputs(user_inputs)
+    let dp: DpResult = score_pw_buf(pw, ui.view_of(), ref_year, false)
+    let (crack_times, score): (CrackTimes, Score) =
+        estimate_attack_times(dp.guesses, dp.guesses_log10)
+    ScoreSummary {
+        guesses: dp.guesses,
+        guesses_log10: dp.guesses_log10,
+        score: score,
+        crack_times: crack_times,
+    }
+}
+
+/// Fast lightweight password evaluation returning [[ScoreSummary]] (`score`, `guesses`,
+/// `guesses_log10`, `crack_times`) without materializing full match strings or feedback.
+pub fn estimate_score_with_reference_year(
+    password: str,
+    user_inputs: [str],
+    ref_year: i32,
+) -> ScoreSummary {
+    if password.len() == 0u64 {
+        return ScoreSummary {
+            guesses: 0u64,
+            guesses_log10: std.f64.NEG_INFINITY,
+            score: .Zero,
+            crack_times: CrackTimes.new(0u64),
+        }
+    }
+    let pw: PwBuf = build_pw_buf(password)
+    eval_pw_buf_summary(pw, user_inputs, ref_year)
+}
+
+/// Fast lightweight password evaluation using [[DEFAULT_REFERENCE_YEAR]].
+@inline
+pub fn estimate_score(password: str, user_inputs: [str]) -> ScoreSummary {
+    estimate_score_with_reference_year(password, user_inputs, DEFAULT_REFERENCE_YEAR)
+}
+
+/// Fast lightweight password evaluation from raw UTF-8 bytes without heap-copying the input.
+pub fn estimate_score_bytes(password: [u8], user_inputs: [str]) -> ScoreSummary fails { std.Malformed } {
+    let pw: PwBuf = build_pw_buf_bytes(password)?
+    eval_pw_buf_summary(pw, user_inputs, DEFAULT_REFERENCE_YEAR)
+}
+
+/// Fast password strength score (`Score.Zero..=Score.Four`) using [[DEFAULT_REFERENCE_YEAR]].
+@inline
+pub fn score_only(password: str, user_inputs: [str]) -> Score {
+    estimate_score(password, user_inputs).score
+}
+
+/// Fast password strength score (`Score.Zero..=Score.Four`) from raw UTF-8 bytes.
+@inline
+pub fn score_only_bytes(password: [u8], user_inputs: [str]) -> Score fails { std.Malformed } {
+    estimate_score_bytes(password, user_inputs)?.score
+}

@@ -1,0 +1,128 @@
+/// Compact zero-allocation keyboard adjacency graphs derived from `zxcvbn 3.1.2`.
+///
+/// Encodes all 4 official keyboard/keypad layouts (`qwerty`, `dvorak`, `keypad`, `mac_keypad`)
+/// as direct-indexed `const str` tables (2,544 bytes total) with O(1) neighbor lookup and
+/// zero heap allocation.
+namespace zxcvbn
+
+/// Number of starting keys on the QWERTY / DVORAK keyboards (`94`).
+pub const KEYBOARD_STARTING_POSITIONS: u64 = 94u64
+
+/// Integer average degree of the QWERTY keyboard graph (`sum / 94 = 4`, exact `zxcvbn 3.1.2` parity).
+pub const KEYBOARD_AVERAGE_DEGREE: u64 = 4u64
+
+/// Number of starting keys on the standard keypad (`15`).
+pub const KEYPAD_STARTING_POSITIONS: u64 = 15u64
+
+/// Integer average degree of the standard keypad graph (`sum / 15 = 5`, exact `zxcvbn 3.1.2` parity).
+pub const KEYPAD_AVERAGE_DEGREE: u64 = 5u64
+
+/// Graph ID constants.
+pub const GRAPH_QWERTY: u8 = 0u8
+pub const GRAPH_DVORAK: u8 = 1u8
+pub const GRAPH_KEYPAD: u8 = 2u8
+pub const GRAPH_MAC_KEYPAD: u8 = 3u8
+
+/// Exact 49-character shifted-key bitmask matching `SHIFTED_CHARS` in `zxcvbn 3.1.2`.
+priv const SHIFTED_MASK_LO: u64 = 0xd4000f7e00000000u64
+priv const SHIFTED_MASK_HI: u64 = 0x78000000efffffffu64
+
+/// QWERTY adjacency table: ASCII 33..=126, 6 directions * 2 bytes (unshifted, shifted).
+priv const GRAPH_QWERTY_DATA: str = "`~\x00\x00\x00\x002@qQ\x00\x00;:[{]}\x00\x00\x00\x00/?2@\x00\x00\x00\x004\x24eEwW3#\x00\x00\x00\x005%rReE4\x24\x00\x00\x00\x006^tTrR6^\x00\x00\x00\x008*uUyY;:[{]}\x00\x00\x00\x00/?8*\x00\x00\x00\x000)oOiI9(\x00\x00\x00\x00-_pPoO7&\x00\x00\x00\x009(iIuU-_\x00\x00\x00\x00\x00\x00]}[{mMkKlL.>\x00\x00\x00\x000)\x00\x00\x00\x00=+[{pP,<lL;:/?\x00\x00\x00\x00.>;:'\"\x00\x00\x00\x00\x00\x009(\x00\x00\x00\x00-_pPoO`~\x00\x00\x00\x002@qQ\x00\x001!\x00\x00\x00\x003#wWqQ2@\x00\x00\x00\x004\x24eEwW3#\x00\x00\x00\x005%rReE4\x24\x00\x00\x00\x006^tTrR5%\x00\x00\x00\x007&yYtT6^\x00\x00\x00\x008*uUyY7&\x00\x00\x00\x009(iIuU8*\x00\x00\x00\x000)oOiIlLpP[{'\"/?.>lLpP[{'\"/?.>mMkKlL.>\x00\x00\x00\x00-_\x00\x00\x00\x00\x00\x00]}[{,<lL;:/?\x00\x00\x00\x00.>;:'\"\x00\x00\x00\x00\x00\x001!\x00\x00\x00\x003#wWqQ\x00\x00qQwWsSzZ\x00\x00vVgGhHnN\x00\x00\x00\x00xXdDfFvV\x00\x00\x00\x00sSeErRfFcCxXwW3#4\x24rRdDsSdDrRtTgGvVcCfFtTyYhHbBvVgGyYuUjJnNbBuU8*9(oOkKjJhHuUiIkKmMnNjJiIoOlL,<mMkKoOpP;:.>,<nNjJkK,<\x00\x00\x00\x00bBhHjJmM\x00\x00\x00\x00iI9(0)pPlLkKoO0)-_[{;:lL\x00\x001!2@wWaA\x00\x00eE4\x245%tTfFdDaAwWeEdDxXzZrR5%6^yYgGfFyY7&8*iIjJhHcCfFgGbB\x00\x00\x00\x00qQ2@3#eEsSaAzZsSdDcC\x00\x00\x00\x00tT6^7&uUhHgG\x00\x00aAsSxX\x00\x00\x00\x00pP-_=+]}'\";:]}\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00[{=+\x00\x00\\|\x00\x00'\"5%\x00\x00\x00\x007&yYtT0)\x00\x00\x00\x00=+[{pP\x00\x00\x00\x00\x00\x001!\x00\x00\x00\x00\x00\x00qQwWsSzZ\x00\x00vVgGhHnN\x00\x00\x00\x00xXdDfFvV\x00\x00\x00\x00sSeErRfFcCxXwW3#4\x24rRdDsSdDrRtTgGvVcCfFtTyYhHbBvVgGyYuUjJnNbBuU8*9(oOkKjJhHuUiIkKmMnNjJiIoOlL,<mMkKoOpP;:.>,<nNjJkK,<\x00\x00\x00\x00bBhHjJmM\x00\x00\x00\x00iI9(0)pPlLkKoO0)-_[{;:lL\x00\x001!2@wWaA\x00\x00eE4\x245%tTfFdDaAwWeEdDxXzZrR5%6^yYgGfFyY7&8*iIjJhHcCfFgGbB\x00\x00\x00\x00qQ2@3#eEsSaAzZsSdDcC\x00\x00\x00\x00tT6^7&uUhHgG\x00\x00aAsSxX\x00\x00\x00\x00pP-_=+]}'\";:]}\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00[{=+\x00\x00\\|\x00\x00'\"\x00\x00\x00\x00\x00\x001!\x00\x00\x00\x00"
+
+/// DVORAK adjacency table: ASCII 33..=126, 6 directions * 2 bytes (unshifted, shifted).
+priv const GRAPH_DVORAK_DATA: str = "`~\x00\x00\x00\x002@'\"\x00\x00\x00\x001!2@,<aA\x00\x002@\x00\x00\x00\x004\x24.>,<3#\x00\x00\x00\x005%pP.>4\x24\x00\x00\x00\x006^yYpP6^\x00\x00\x00\x008*gGfF\x00\x001!2@,<aA\x00\x008*\x00\x00\x00\x000)rRcC9(\x00\x00\x00\x00[{lLrR7&\x00\x00\x00\x009(cCgG/?]}\x00\x00\\|\x00\x00-_'\"2@3#.>oOaAsS/?=+\x00\x00\x00\x00zZ,<3#4\x24pPeEoOlL[{]}=+-_sS9(\x00\x00\x00\x00[{lLrR`~\x00\x00\x00\x002@'\"\x00\x001!\x00\x00\x00\x003#,<'\"2@\x00\x00\x00\x004\x24.>,<3#\x00\x00\x00\x005%pP.>4\x24\x00\x00\x00\x006^yYpP5%\x00\x00\x00\x007&fFyY6^\x00\x00\x00\x008*gGfF7&\x00\x00\x00\x009(cCgG8*\x00\x00\x00\x000)rRcC\x00\x00aAoOqQ\x00\x00\x00\x00\x00\x00aAoOqQ\x00\x00\x00\x00'\"2@3#.>oOaA/?]}\x00\x00\\|\x00\x00-_,<3#4\x24pPeEoOlL[{]}=+-_sS1!\x00\x00\x00\x003#,<'\"\x00\x00'\",<oO;:\x00\x00xXdDhHmM\x00\x00\x00\x00gG8*9(rRtThHiIfFgGhHbBxXoO.>pPuUjJqQyY6^7&gGdDiIfF7&8*cChHdDdDgGcCtTmMbBuUyYfFdDxXkKqQeEuUkK\x00\x00\x00\x00jJuUiIxX\x00\x00\x00\x00rR0)[{/?sSnNbBhHtTwW\x00\x00\x00\x00tTrRlLsSvVwWaA,<.>eEqQ;:.>4\x245%yYuUeE;:oOeEjJ\x00\x00\x00\x00cC9(0)lLnNtTnNlL/?-_zZvVhHcCrRnNwWmMeEpPyYiIkKjJwWnNsSzZ\x00\x00\x00\x00mMtTnNvV\x00\x00\x00\x00kKiIdDbB\x00\x00\x00\x00pP5%6^fFiIuUvVsS-_\x00\x00\x00\x00\x00\x000)\x00\x00\x00\x00]}/?lL=+\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00[{\x00\x00\x00\x00\x00\x00=+/?5%\x00\x00\x00\x007&fFyYsS/?=+\x00\x00\x00\x00zZ\x00\x00\x00\x00\x00\x001!\x00\x00\x00\x00\x00\x00'\",<oO;:\x00\x00xXdDhHmM\x00\x00\x00\x00gG8*9(rRtThHiIfFgGhHbBxXoO.>pPuUjJqQyY6^7&gGdDiIfF7&8*cChHdDdDgGcCtTmMbBuUyYfFdDxXkKqQeEuUkK\x00\x00\x00\x00jJuUiIxX\x00\x00\x00\x00rR0)[{/?sSnNbBhHtTwW\x00\x00\x00\x00tTrRlLsSvVwWaA,<.>eEqQ;:.>4\x245%yYuUeE;:oOeEjJ\x00\x00\x00\x00cC9(0)lLnNtTnNlL/?-_zZvVhHcCrRnNwWmMeEpPyYiIkKjJwWnNsSzZ\x00\x00\x00\x00mMtTnNvV\x00\x00\x00\x00kKiIdDbB\x00\x00\x00\x00pP5%6^fFiIuUvVsS-_\x00\x00\x00\x00\x00\x000)\x00\x00\x00\x00]}/?lL=+\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00[{\x00\x00\x00\x00\x00\x00=+/?\x00\x00\x00\x00\x00\x001!\x00\x00\x00\x00"
+
+/// Keypad adjacency table: ASCII 42..=57, 8 directions * 1 byte.
+priv const GRAPH_KEYPAD_DATA: str = "/\x00\x00\x00-+989*-\x00\x00\x00\x006\x00\x00\x00\x00\x00\x00\x00\x00*\x00\x00\x00\x00\x00+9023\x00\x00\x00\x00\x00\x00\x00\x00\x00*987\x00123.\x00\x00\x00\x00\x004520\x00\x0014563.0\x00256\x00\x00\x00.0\x00\x0078521\x0047896321589+\x00\x0032\x00\x00\x00/854\x007\x00/*96548/*-+\x0065"
+
+/// Mac keypad adjacency table: ASCII 42..=61, 8 directions * 1 byte.
+priv const GRAPH_MAC_KEYPAD_DATA: str = "/\x00\x00\x00\x00\x00-969-\x00\x00\x00\x003\x00\x00\x00\x00\x00\x00\x00\x009/*\x00\x00\x00+6023\x00\x00\x00\x00\x00=\x00\x00\x00*-98\x00123.\x00\x00\x00\x00\x004520\x00\x0014563.0\x00256+\x00\x00.0\x00\x0078521\x0047896321589-+\x0032\x00\x00\x00=854\x007\x00=/96548=/*-+65\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00/987"
+
+/// Canonical graph name string matching `zxcvbn 3.1.2`.
+@inline
+pub fn graph_name(graph_id: u8) -> str {
+    if graph_id == GRAPH_QWERTY {
+        "qwerty"
+    } else if graph_id == GRAPH_DVORAK {
+        "dvorak"
+    } else if graph_id == GRAPH_KEYPAD {
+        "keypad"
+    } else {
+        "mac_keypad"
+    }
+}
+
+/// Whether `c` is in the official `SHIFTED_CHARS` set of `zxcvbn 3.1.2`.
+@inline(always)
+pub fn is_shifted_char(c: u32) -> bool {
+    if c < 64u32 {
+        ((SHIFTED_MASK_LO >> c.to_u64()) & 1u64) != 0u64
+    } else if c < 128u32 {
+        ((SHIFTED_MASK_HI >> (c - 64u32).to_u64()) & 1u64) != 0u64
+    } else {
+        false
+    }
+}
+
+/// Checks if `cur` is adjacent to `prev` in keyboard graph `graph_id`.
+/// Returns `(direction, shifted)` packed as `(dir << 1) | shifted`, or `-1` if not adjacent.
+@inline
+pub fn graph_adjacency(graph_id: u8, prev: u32, cur: u32) -> i32 {
+    if cur < 33u32 || cur > 126u32 {
+        return -1i32
+    }
+    let cb: u8 = cur.to_u8()
+    if graph_id == GRAPH_QWERTY || graph_id == GRAPH_DVORAK {
+        if prev < 33u32 || prev > 126u32 {
+            return -1i32
+        }
+        let tbl: [u8] = if graph_id == GRAPH_QWERTY { GRAPH_QWERTY_DATA } else { GRAPH_DVORAK_DATA }
+        let base: u64 = (prev - 33u32).to_u64() * 12u64
+        let d: u64 = 0u64
+        while d < 6u64 {
+            let off: u64 = base + d * 2u64
+            let u0: u8 = tbl[off]
+            if u0 != 0u8 {
+                if u0 == cb {
+                    return (d.to_i32() << 1i32)
+                }
+                if tbl[off + 1u64] == cb {
+                    return (d.to_i32() << 1i32) | 1i32
+                }
+            }
+            d += 1u64
+        }
+        return -1i32
+    }
+    if graph_id == GRAPH_KEYPAD {
+        if prev < 42u32 || prev > 57u32 {
+            return -1i32
+        }
+        let tbl: [u8] = GRAPH_KEYPAD_DATA
+        let base: u64 = (prev - 42u32).to_u64() * 8u64
+        let d: u64 = 0u64
+        while d < 8u64 {
+            let u0: u8 = tbl[base + d]
+            if u0 != 0u8 && u0 == cb {
+                return (d.to_i32() << 1i32)
+            }
+            d += 1u64
+        }
+        return -1i32
+    }
+    if prev < 42u32 || prev > 61u32 {
+        return -1i32
+    }
+    let tbl: [u8] = GRAPH_MAC_KEYPAD_DATA
+    let base: u64 = (prev - 42u32).to_u64() * 8u64
+    let d: u64 = 0u64
+    while d < 8u64 {
+        let u0: u8 = tbl[base + d]
+        if u0 != 0u8 && u0 == cb {
+            return (d.to_i32() << 1i32)
+        }
+        d += 1u64
+    }
+    -1i32
+}

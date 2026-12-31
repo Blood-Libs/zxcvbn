@@ -1,0 +1,1209 @@
+/// Comprehensive unit & regression test suite porting every test from
+/// `zxcvbn 3.1.2` (`src/lib.rs`, `src/matching/mod.rs`, `src/scoring.rs`,
+/// `src/time_estimates.rs`, `src/feedback.rs`) plus dictionary & API coverage.
+namespace zxcvbn
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    let diff: f64 = a - b
+    let abs_d: f64 = if diff < 0.0 { -diff } else { diff }
+    abs_d <= eps
+}
+
+priv fn has_match_span(matches: [Match], token: str, i: u64, j: u64, variant: str) -> bool {
+    let k: u64 = 0u64
+    while k < matches.len() {
+        let m: view Match = matches[k]
+        if m.token == token && m.i == i && m.j == j && m.pattern.variant_name() == variant {
+            return true
+        }
+        k += 1u64
+    }
+    false
+}
+
+priv fn find_spatial(matches: [Match], token: str, graph: str) -> Option<SpatialPattern> {
+    let k: u64 = 0u64
+    while k < matches.len() {
+        if matches[k].token == token {
+            match matches[k].pattern {
+                .Spatial(p) => {
+                    if p.graph == graph {
+                        return .Some(SpatialPattern {
+                            graph: p.graph.clone(),
+                            turns: p.turns,
+                            shifted_count: p.shifted_count,
+                        })
+                    }
+                },
+                _ => (),
+            }
+        }
+        k += 1u64
+    }
+    .None
+}
+
+priv fn find_date(matches: [Match], token: str) -> Option<(u64, u64, DatePattern)> {
+    let k: u64 = 0u64
+    while k < matches.len() {
+        if matches[k].token == token {
+            match matches[k].pattern {
+                .Date(p) => {
+                    return .Some((
+                        matches[k].i,
+                        matches[k].j,
+                        DatePattern {
+                            separator: p.separator.clone(),
+                            year: p.year,
+                            month: p.month,
+                            day: p.day,
+                        },
+                    ))
+                },
+                _ => (),
+            }
+        }
+        k += 1u64
+    }
+    .None
+}
+
+priv fn find_repeat(matches: [Match], token: str) -> Option<(u64, u64, str, u64)> {
+    let k: u64 = 0u64
+    while k < matches.len() {
+        if matches[k].token == token {
+            match matches[k].pattern {
+                .Repeat(p) => {
+                    return .Some((matches[k].i, matches[k].j, p.base_token.clone(), p.repeat_count))
+                },
+                _ => (),
+            }
+        }
+        k += 1u64
+    }
+    .None
+}
+
+priv fn find_sequence(matches: [Match], token: str, i: u64, j: u64) -> Option<(str, bool)> {
+    let k: u64 = 0u64
+    while k < matches.len() {
+        if matches[k].token == token && matches[k].i == i && matches[k].j == j {
+            match matches[k].pattern {
+                .Sequence(p) => {
+                    return .Some((p.sequence_name.clone(), p.ascending))
+                },
+                _ => (),
+            }
+        }
+        k += 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 1. Static dictionary & graph table verification
+// ---------------------------------------------------------------------------
+
+test "static_dict_all_six_lists_and_ranks" {
+    assert STATIC_WORD_COUNT == 93_855u64
+    // Top entries from each of the 6 frequency lists
+    assert lookup_static("123456") == .Some(DictHit { dict: .Passwords, rank: 1u64 })
+    assert lookup_static("password") == .Some(DictHit { dict: .Passwords, rank: 2u64 })
+    assert lookup_static("the") == .Some(DictHit { dict: .English, rank: 1u64 })
+    assert lookup_static("you") == .Some(DictHit { dict: .UsTvAndFilm, rank: 1u64 })
+    assert lookup_static("i") == .Some(DictHit { dict: .UsTvAndFilm, rank: 2u64 })
+    assert lookup_static("smith") == .Some(DictHit { dict: .Surnames, rank: 1u64 })
+    assert lookup_static("mary") == .Some(DictHit { dict: .FemaleNames, rank: 1u64 })
+    assert lookup_static("james") == .Some(DictHit { dict: .MaleNames, rank: 1u64 })
+    // Verify 2-char, 3-char, long (>12) words and misses
+    assert lookup_static("an").is_some()
+    assert lookup_static("we").is_some()
+    assert lookup_static("now").is_some()
+    assert lookup_static("correct") == .Some(DictHit { dict: .UsTvAndFilm, rank: 1140u64 })
+    assert lookup_static("horse") == .Some(DictHit { dict: .Passwords, rank: 701u64 })
+    assert lookup_static("battery") == .Some(DictHit { dict: .English, rank: 2197u64 })
+    assert lookup_static("staple") == .Some(DictHit { dict: .English, rank: 6467u64 })
+    assert lookup_static("") == .None
+    assert lookup_static("qzxzqz") == .None
+    assert lookup_static("notawordanywhere123456789") == .None
+}
+
+test "static_graphs_constants_and_shifted_chars" {
+    assert KEYBOARD_STARTING_POSITIONS == 94u64
+    assert KEYBOARD_AVERAGE_DEGREE == 4u64
+    assert KEYPAD_STARTING_POSITIONS == 15u64
+    assert KEYPAD_AVERAGE_DEGREE == 5u64
+    // Official SHIFTED_CHARS parity (including '[' and ']' from upstream zxcvbn 3.1.2)
+    assert is_shifted_char(91u32)  // '['
+    assert is_shifted_char(93u32)  // ']'
+    assert is_shifted_char(64u32)  // '@'
+    assert is_shifted_char(65u32)  // 'A'
+    assert !is_shifted_char(97u32) // 'a'
+    assert !is_shifted_char(48u32) // '0'
+    assert graph_adjacency(GRAPH_QWERTY, 113u32, 119u32) >= 0i32 // q -> w
+    assert graph_adjacency(GRAPH_QWERTY, 113u32, 87u32) >= 0i32  // q -> W (shifted)
+    assert (graph_adjacency(GRAPH_QWERTY, 113u32, 87u32) & 1i32) == 1i32
+    assert graph_adjacency(GRAPH_KEYPAD, 49u32, 53u32) >= 0i32   // 1 -> 5
+    assert graph_adjacency(GRAPH_MAC_KEYPAD, 61u32, 47u32) >= 0i32 // = -> /
+}
+
+// ---------------------------------------------------------------------------
+// 2. End-to-end zxcvbn tests ported from `src/lib.rs`
+// ---------------------------------------------------------------------------
+
+test "upstream_zxcvbn_empty" {
+    let e: Entropy = zxcvbn("", [])
+    assert e.score() == .Zero
+    assert e.guesses() == 0u64
+    assert e.guesses_log10() == std.f64.NEG_INFINITY
+    assert e.crack_times() == CrackTimes.new(0u64)
+    assert e.sequence().len() == 0u64
+    assert e.feedback().is_some()
+}
+
+test "upstream_zxcvbn_rosebud_complex" {
+    let e: Entropy = zxcvbn("r0sebudmaelstrom11/20/91aaaa", [])
+    assert e.guesses_log10().to_u16() == 14u16
+    assert e.score() == .Four
+    assert e.sequence().len() > 0u64
+    assert e.feedback().is_none()
+}
+
+test "upstream_zxcvbn_unicode_old_turkic" {
+    let e: Entropy = zxcvbn("𐰊𐰂𐰄𐰀𐰁", [])
+    assert e.score() == .One
+    assert e.guesses() == 100_001u64
+}
+
+test "upstream_zxcvbn_unicode_2" {
+    let e: Entropy = zxcvbn("r0sebudmaelstrom丂/20/91aaaa", [])
+    assert e.score() == .Four
+}
+
+test "upstream_issue_13" {
+    let e: Entropy = zxcvbn("Imaginative-Say-Shoulder-Dish-0", [])
+    assert e.score() == .Four
+}
+
+test "upstream_issue_15_example_1_exact_guesses" {
+    let e: Entropy = zxcvbn("TestMeNow!", [])
+    assert e.guesses() == 372_010_000u64
+    assert approx_eq(e.guesses_log10(), 8.57055461430783, 1e-12)
+    assert e.score() == .Three
+}
+
+test "upstream_issue_15_example_2_exact_guesses" {
+    let e: Entropy = zxcvbn("hey<123", [])
+    assert e.guesses() == 1_010_000u64
+    assert approx_eq(e.guesses_log10(), 6.004321373782642, 1e-12)
+    assert e.score() == .Two
+}
+
+test "upstream_overflow_safety" {
+    let e: Entropy = zxcvbn("!QASW@#EDFR$%TGHY^&UJKI*(OL", [])
+    assert e.guesses() == std.u64.MAX
+    assert e.guesses_log10() > std.f64.log10(std.u64.MAX.to_f64())
+    assert e.score() == .Four
+}
+
+test "upstream_unicode_mb_exact_guesses" {
+    let e: Entropy = zxcvbn("08märz2010", [])
+    assert e.guesses() == 100_010_000u64
+    assert e.score() == .Three
+}
+
+test "upstream_long_match_sequence_doesnt_trap" {
+    let pw: str = ""
+    let i: u64 = 0u64
+    while i < 28u64 {
+        pw.push("baa")
+        i += 1u64
+    }
+    let e: Entropy = zxcvbn(pw, [])
+    assert e.guesses_log10().is_finite()
+}
+
+test "upstream_long_spatial_match_doesnt_trap" {
+    let pw17: str = ""
+    let i: u64 = 0u64
+    while i < 17u64 { pw17.push("aZ"); i += 1u64 }
+    assert zxcvbn(pw17, []).guesses_log10().is_finite()
+
+    let pw50: str = ""
+    let j: u64 = 0u64
+    while j < 50u64 { pw50.push("aZ"); j += 1u64 }
+    assert zxcvbn(pw50, []).guesses_log10().is_finite()
+}
+
+test "upstream_long_dictionary_match_doesnt_trap" {
+    let pw1: str = ""
+    let ui1: str = ""
+    let i: u64 = 0u64
+    while i < 50u64 {
+        pw1.push("aZ")
+        ui1.push("az")
+        i += 1u64
+    }
+    assert zxcvbn(pw1, [ui1]).guesses_log10().is_finite()
+
+    let pw2: str = ""
+    let ui2: str = ""
+    let j: u64 = 0u64
+    while j < 50u64 {
+        pw2.push("a4")
+        ui2.push("aa")
+        j += 1u64
+    }
+    assert zxcvbn(pw2, [ui2]).guesses_log10().is_finite()
+}
+
+test "truncation_at_100_unicode_chars" {
+    let base: str = ""
+    let i: u64 = 0u64
+    while i < 100u64 {
+        base.push("x")
+        i += 1u64
+    }
+    let extra: str = base.clone()
+    extra.push("9999999999password")
+    let e1: Entropy = zxcvbn(base, [])
+    let e2: Entropy = zxcvbn(extra, [])
+    assert e1.guesses() == e2.guesses()
+    assert e1.score() == e2.score()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Dictionary, ReverseDictionary, and L33t matcher tests (`src/matching/mod.rs`)
+// ---------------------------------------------------------------------------
+
+test "dictionary_words_containing_other_words" {
+    let ms: Vec<Match> = omnimatch("motherboard", [])
+    assert has_match_span(ms.view_of(), "mother", 0u64, 5u64, "dictionary")
+    assert has_match_span(ms.view_of(), "motherboard", 0u64, 10u64, "dictionary")
+    assert has_match_span(ms.view_of(), "board", 6u64, 10u64, "dictionary")
+}
+
+test "dictionary_overlapping_words" {
+    let ms: Vec<Match> = omnimatch("1abcdef12", [])
+    assert has_match_span(ms.view_of(), "1abcdef", 0u64, 6u64, "dictionary")
+    assert has_match_span(ms.view_of(), "abcdef12", 1u64, 8u64, "dictionary")
+}
+
+test "dictionary_ignores_uppercasing" {
+    let ms: Vec<Match> = omnimatch("BoaRdZ", [])
+    assert has_match_span(ms.view_of(), "BoaRd", 0u64, 4u64, "dictionary")
+}
+
+test "dictionary_surrounded_by_non_words" {
+    let ms: Vec<Match> = omnimatch("asdf1234&*", [])
+    assert has_match_span(ms.view_of(), "asdf", 0u64, 3u64, "dictionary")
+    assert has_match_span(ms.view_of(), "asdf1234", 0u64, 7u64, "dictionary")
+}
+
+test "dictionary_user_inputs_and_rank_override" {
+    let ms: Vec<Match> = omnimatch("bejeebus", ["bejeebus"])
+    assert has_match_span(ms.view_of(), "bejeebus", 0u64, 7u64, "dictionary")
+    let e_without: Entropy = zxcvbn("bejeebus", [])
+    let e_with: Entropy = zxcvbn("bejeebus", ["bejeebus"])
+    assert e_with.guesses() < e_without.guesses()
+    assert e_with.guesses() == 2u64 // rank 1 + additive 1
+    assert e_with.score() == .Zero
+
+    // Duplicate user input keeps LAST rank (exact HashMap::from_iter parity)
+    let e_dup: Entropy = zxcvbn("bejeebus", ["bejeebus", "other", "BEJEEBUS"])
+    assert e_dup.guesses() == 4u64 // rank 3 + additive 1
+}
+
+test "reverse_dictionary_matches" {
+    let ms: Vec<Match> = omnimatch("rehtom", [])
+    let found_rev: bool = false
+    let k: u64 = 0u64
+    while k < ms.len() {
+        if ms[k].token == "rehtom" && ms[k].i == 0u64 && ms[k].j == 5u64 {
+            match ms[k].pattern {
+                .Dictionary(p) => {
+                    if p.reversed && p.matched_word == "mother" {
+                        found_rev = true
+                    }
+                },
+                _ => (),
+            }
+        }
+        k += 1u64
+    }
+    assert found_rev
+
+    let e: Entropy = zxcvbn("drowssap", [])
+    assert e.score() == .Zero
+}
+
+test "l33t_dictionary_matches_and_overlapping" {
+    let ms1: Vec<Match> = omnimatch("m0th3r", [])
+    let found_m: bool = false
+    let k: u64 = 0u64
+    while k < ms1.len() {
+        if ms1[k].token == "m0th3r" && ms1[k].i == 0u64 && ms1[k].j == 5u64 {
+            match ms1[k].pattern {
+                .Dictionary(p) => {
+                    if p.l33t && p.matched_word == "mother" {
+                        found_m = true
+                    }
+                },
+                _ => (),
+            }
+        }
+        k += 1u64
+    }
+    assert found_m
+
+    let e_m: Entropy = zxcvbn("m0th3r", [])
+    assert e_m.guesses() == 613u64
+    assert e_m.score() == .Zero
+
+    let ms2: Vec<Match> = omnimatch("p@ssw0rd", [])
+    assert has_match_span(ms2.view_of(), "p@ss", 0u64, 3u64, "dictionary")
+    assert has_match_span(ms2.view_of(), "@ssw0rd", 1u64, 7u64, "dictionary")
+    let e_p: Entropy = zxcvbn("p@ssw0rd", [])
+    assert e_p.guesses() == 9u64
+    assert e_p.score() == .Zero
+    let e_a: Entropy = zxcvbn("4dm1n", [])
+    assert e_a.guesses() == 2_861u64
+    assert e_a.score() == .One
+}
+
+test "l33t_rejects_multiple_subs_for_same_letter_and_non_words" {
+    let ms: Vec<Match> = omnimatch("p4@ssword", [])
+    let matched_full: bool = false
+    let k: u64 = 0u64
+    while k < ms.len() {
+        if ms[k].token == "p4@ssword" {
+            match ms[k].pattern {
+                .Dictionary(p) => { if p.l33t { matched_full = true } },
+                _ => (),
+            }
+        }
+        k += 1u64
+    }
+    assert !matched_full
+
+    let ms_single: Vec<Match> = omnimatch("4 ( @", [])
+    let has_l33t: bool = false
+    let j: u64 = 0u64
+    while j < ms_single.len() {
+        match ms_single[j].pattern {
+            .Dictionary(p) => { if p.l33t { has_l33t = true } },
+            _ => (),
+        }
+        j += 1u64
+    }
+    assert !has_l33t
+}
+
+// ---------------------------------------------------------------------------
+// 4. Spatial matcher tests (all 4 keyboard layouts)
+// ---------------------------------------------------------------------------
+
+test "spatial_ignores_short_patterns" {
+    let samples: [str; 4] = ["", "/", "qw", "*/"]
+    let spatial_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let ms: Vec<Match> = omnimatch(samples[i], [])
+        let k: u64 = 0u64
+        while k < ms.len() {
+            if ms[k].pattern.variant_name() == "spatial" {
+                spatial_count += 1u64
+            }
+            k += 1u64
+        }
+        i += 1u64
+    }
+    assert spatial_count == 0u64
+}
+
+test "spatial_qwerty_patterns" {
+    let ms1: Vec<Match> = omnimatch("12345", [])
+    let s1: SpatialPattern = find_spatial(ms1.view_of(), "12345", "qwerty").unwrap_or(
+        SpatialPattern { graph: "", turns: 0u64, shifted_count: 0u64 },
+    )
+    assert s1.turns == 1u64 && s1.shifted_count == 0u64
+
+    let ms2: Vec<Match> = omnimatch("@WSX", [])
+    let s2: SpatialPattern = find_spatial(ms2.view_of(), "@WSX", "qwerty").unwrap_or(
+        SpatialPattern { graph: "", turns: 0u64, shifted_count: 0u64 },
+    )
+    assert s2.turns == 1u64 && s2.shifted_count == 4u64
+
+    let ms3: Vec<Match> = omnimatch("6tfGHJ", [])
+    let s3: SpatialPattern = find_spatial(ms3.view_of(), "6tfGHJ", "qwerty").unwrap_or(
+        SpatialPattern { graph: "", turns: 0u64, shifted_count: 0u64 },
+    )
+    assert s3.turns == 2u64 && s3.shifted_count == 3u64
+
+    let ms4: Vec<Match> = omnimatch("hGFd", [])
+    let s4: SpatialPattern = find_spatial(ms4.view_of(), "hGFd", "qwerty").unwrap_or(
+        SpatialPattern { graph: "", turns: 0u64, shifted_count: 0u64 },
+    )
+    assert s4.turns == 1u64 && s4.shifted_count == 2u64
+
+    let ms5: Vec<Match> = omnimatch("/;p09876yhn", [])
+    let s5: SpatialPattern = find_spatial(ms5.view_of(), "/;p09876yhn", "qwerty").unwrap_or(
+        SpatialPattern { graph: "", turns: 0u64, shifted_count: 0u64 },
+    )
+    assert s5.turns == 3u64 && s5.shifted_count == 0u64
+
+    let ms6: Vec<Match> = omnimatch("Xdr%", [])
+    let s6: SpatialPattern = find_spatial(ms6.view_of(), "Xdr%", "qwerty").unwrap_or(
+        SpatialPattern { graph: "", turns: 0u64, shifted_count: 0u64 },
+    )
+    assert s6.turns == 1u64 && s6.shifted_count == 2u64
+}
+
+test "spatial_keypad_mac_keypad_and_dvorak" {
+    let k1: SpatialPattern = find_spatial(omnimatch("159-", []).view_of(), "159-", "keypad").unwrap_or(
+        SpatialPattern { graph: "", turns: 0u64, shifted_count: 0u64 },
+    )
+    assert k1.turns == 1u64 && k1.shifted_count == 0u64
+
+    let k2: SpatialPattern = find_spatial(omnimatch("*84", []).view_of(), "*84", "keypad").unwrap_or(
+        SpatialPattern { graph: "", turns: 0u64, shifted_count: 0u64 },
+    )
+    assert k2.turns == 1u64 && k2.shifted_count == 0u64
+
+    let k3: SpatialPattern = find_spatial(omnimatch("/8520", []).view_of(), "/8520", "keypad").unwrap_or(
+        SpatialPattern { graph: "", turns: 0u64, shifted_count: 0u64 },
+    )
+    assert k3.turns == 1u64 && k3.shifted_count == 0u64
+
+    let m1: SpatialPattern = find_spatial(omnimatch("/963.", []).view_of(), "/963.", "mac_keypad").unwrap_or(
+        SpatialPattern { graph: "", turns: 0u64, shifted_count: 0u64 },
+    )
+    assert m1.turns == 1u64 && m1.shifted_count == 0u64
+
+    let m2: SpatialPattern = find_spatial(omnimatch("*-632.0214", []).view_of(), "*-632.0214", "mac_keypad").unwrap_or(
+        SpatialPattern { graph: "", turns: 0u64, shifted_count: 0u64 },
+    )
+    assert m2.turns == 9u64 && m2.shifted_count == 0u64
+
+    let d1: SpatialPattern = find_spatial(omnimatch("aoEP%yIxkjq:", []).view_of(), "aoEP%yIxkjq:", "dvorak").unwrap_or(
+        SpatialPattern { graph: "", turns: 0u64, shifted_count: 0u64 },
+    )
+    assert d1.turns == 4u64 && d1.shifted_count == 5u64
+
+    let d2: SpatialPattern = find_spatial(omnimatch(";qoaOQ:Aoq;a", []).view_of(), ";qoaOQ:Aoq;a", "dvorak").unwrap_or(
+        SpatialPattern { graph: "", turns: 0u64, shifted_count: 0u64 },
+    )
+    assert d2.turns == 11u64 && d2.shifted_count == 4u64
+}
+
+// ---------------------------------------------------------------------------
+// 5. Repeat matcher tests
+// ---------------------------------------------------------------------------
+
+test "repeat_embedded_and_adjacent_and_non_adjacent" {
+    let r1: Option<(u64, u64, str, u64)> = find_repeat(omnimatch("y4@&&&&&u%7", []).view_of(), "&&&&&")
+    assert r1 == .Some((3u64, 7u64, "&", 5u64))
+
+    let ms_adj: Vec<Match> = omnimatch("BBB1111aaaaa@@@@@@", [])
+    assert find_repeat(ms_adj.view_of(), "BBB") == .Some((0u64, 2u64, "B", 3u64))
+    assert find_repeat(ms_adj.view_of(), "1111") == .Some((3u64, 6u64, "1", 4u64))
+    assert find_repeat(ms_adj.view_of(), "aaaaa") == .Some((7u64, 11u64, "a", 5u64))
+    assert find_repeat(ms_adj.view_of(), "@@@@@@") == .Some((12u64, 17u64, "@", 6u64))
+
+    let ms_non: Vec<Match> = omnimatch("2818BBBbzsdf1111@*&@!aaaaaEUDA@@@@@@1729", [])
+    assert find_repeat(ms_non.view_of(), "BBB") == .Some((4u64, 6u64, "B", 3u64))
+    assert find_repeat(ms_non.view_of(), "1111") == .Some((12u64, 15u64, "1", 4u64))
+    assert find_repeat(ms_non.view_of(), "aaaaa") == .Some((21u64, 25u64, "a", 5u64))
+    assert find_repeat(ms_non.view_of(), "@@@@@@") == .Some((30u64, 35u64, "@", 6u64))
+}
+
+test "repeat_multi_char_greedy_vs_lazy_and_multibyte_utf8" {
+    assert find_repeat(omnimatch("abab", []).view_of(), "abab") == .Some((0u64, 3u64, "ab", 2u64))
+    assert find_repeat(omnimatch("aabaab", []).view_of(), "aabaab") == .Some((0u64, 5u64, "aab", 2u64))
+    assert find_repeat(omnimatch("abababab", []).view_of(), "abababab") == .Some((0u64, 7u64, "ab", 4u64))
+    assert find_repeat(omnimatch("aaaaa", []).view_of(), "aaaaa") == .Some((0u64, 4u64, "a", 5u64))
+    // Multibyte emoji repeat: x🐱🐶🐱🐶
+    let emoji_pw: str = "x\u{1F431}\u{1F436}\u{1F431}\u{1F436}"
+    let expected_tok: str = "\u{1F431}\u{1F436}\u{1F431}\u{1F436}"
+    let expected_base: str = "\u{1F431}\u{1F436}"
+    assert find_repeat(omnimatch(emoji_pw, []).view_of(), expected_tok)
+        == .Some((1u64, 4u64, expected_base, 2u64))
+}
+
+// ---------------------------------------------------------------------------
+// 6. Sequence & Regex matcher tests
+// ---------------------------------------------------------------------------
+
+test "sequence_overlapping_embedded_and_classes" {
+    let ms_ov: Vec<Match> = omnimatch("abcbabc", [])
+    assert find_sequence(ms_ov.view_of(), "abc", 0u64, 2u64) == .Some(("lower", true))
+    assert find_sequence(ms_ov.view_of(), "cba", 2u64, 4u64) == .Some(("lower", false))
+    assert find_sequence(ms_ov.view_of(), "abc", 4u64, 6u64) == .Some(("lower", true))
+
+    let ms_emb: Vec<Match> = omnimatch("!jihg22", [])
+    assert find_sequence(ms_emb.view_of(), "jihg", 1u64, 4u64) == .Some(("lower", false))
+
+    assert find_sequence(omnimatch("ABC", []).view_of(), "ABC", 0u64, 2u64) == .Some(("upper", true))
+    assert find_sequence(omnimatch("CBA", []).view_of(), "CBA", 0u64, 2u64) == .Some(("upper", false))
+    assert find_sequence(omnimatch("zxvt", []).view_of(), "zxvt", 0u64, 3u64) == .Some(("lower", false))
+    assert find_sequence(omnimatch("0369", []).view_of(), "0369", 0u64, 3u64) == .Some(("digits", true))
+    assert find_sequence(omnimatch("97531", []).view_of(), "97531", 0u64, 4u64) == .Some(("digits", false))
+}
+
+test "regex_recent_year_matching" {
+    assert has_match_span(omnimatch("1922", []).view_of(), "1922", 0u64, 3u64, "regex")
+    assert has_match_span(omnimatch("2017", []).view_of(), "2017", 0u64, 3u64, "regex")
+    assert has_match_span(omnimatch("abc2024xyz", []).view_of(), "2024", 3u64, 6u64, "regex")
+    // Non-overlapping captures_iter semantics on "192020"
+    let ms: Vec<Match> = omnimatch("192020", [])
+    assert has_match_span(ms.view_of(), "1920", 0u64, 3u64, "regex")
+    assert !has_match_span(ms.view_of(), "2020", 2u64, 5u64, "regex")
+}
+
+// ---------------------------------------------------------------------------
+// 7. Date matcher tests
+// ---------------------------------------------------------------------------
+
+test "date_various_separators" {
+    let seps: [str; 7] = ["", " ", "-", "/", "\\", "_", "."]
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let sep: str = seps[i]
+        let pw: str = "13${sep}2${sep}1921"
+        let res: Option<(u64, u64, DatePattern)> = find_date(omnimatch(pw, []).view_of(), pw)
+        if res is .Some((di, dj, p)) {
+            assert di == 0u64
+            assert dj == pw.len() - 1u64
+            assert p.year == 1921i32
+            assert p.month == 2i8
+            assert p.day == 13i8
+            assert p.separator == sep
+        } else {
+            assert false
+        }
+        i += 1u64
+    }
+}
+
+test "date_closest_to_ref_year_and_zero_padded_and_overlapping" {
+    let r1: Option<(u64, u64, DatePattern)> = find_date(
+        omnimatch_with_reference_year("111526", [], 2026i32).view_of(),
+        "111526",
+    )
+    if r1 is .Some((i1, j1, p1)) {
+        assert i1 == 0u64 && j1 == 5u64
+        assert p1.year == 2026i32 && p1.month == 11i8 && p1.day == 15i8 && p1.separator == ""
+    } else {
+        assert false
+    }
+
+    let r2: Option<(u64, u64, DatePattern)> = find_date(omnimatch("02/02/02", []).view_of(), "02/02/02")
+    if r2 is .Some((i2, j2, p2)) {
+        assert i2 == 0u64 && j2 == 7u64
+        assert p2.year == 2002i32 && p2.month == 2i8 && p2.day == 2i8 && p2.separator == "/"
+    } else {
+        assert false
+    }
+
+    let r3: Option<(u64, u64, DatePattern)> = find_date(omnimatch("a1/1/91!", []).view_of(), "1/1/91")
+    if r3 is .Some((i3, j3, p3)) {
+        assert i3 == 1u64 && j3 == 6u64
+        assert p3.year == 1991i32 && p3.month == 1i8 && p3.day == 1i8
+    } else {
+        assert false
+    }
+
+    let ms_ov: Vec<Match> = omnimatch("12/20/1991.12.20", [])
+    if find_date(ms_ov.view_of(), "12/20/1991") is .Some((oi1, oj1, _)) {
+        assert oi1 == 0u64 && oj1 == 9u64
+    } else {
+        assert false
+    }
+    if find_date(ms_ov.view_of(), "1991.12.20") is .Some((oi2, oj2, _)) {
+        assert oi2 == 6u64 && oj2 == 15u64
+    } else {
+        assert false
+    }
+
+    let ms_pad: Vec<Match> = omnimatch("912/20/919", [])
+    if find_date(ms_pad.view_of(), "12/20/91") is .Some((pi1, pj1, _)) {
+        assert pi1 == 1u64 && pj1 == 8u64
+    } else {
+        assert false
+    }
+}
+
+test "omnimatch_composite_password" {
+    assert omnimatch("", []).len() == 0u64
+    let ms: Vec<Match> = omnimatch("r0sebudmaelstrom11/20/91aaaa", [])
+    assert has_match_span(ms.view_of(), "r0sebud", 0u64, 6u64, "dictionary")
+    assert has_match_span(ms.view_of(), "maelstrom", 7u64, 15u64, "dictionary")
+    assert has_match_span(ms.view_of(), "11/20/91", 16u64, 23u64, "date")
+    assert has_match_span(ms.view_of(), "aaaa", 24u64, 27u64, "repeat")
+}
+
+// ---------------------------------------------------------------------------
+// 8. Scoring unit tests (`src/scoring.rs`)
+// ---------------------------------------------------------------------------
+
+test "scoring_n_ck_and_factorial" {
+    assert n_ck(0u64, 0u64) == 1u64
+    assert n_ck(1u64, 0u64) == 1u64
+    assert n_ck(5u64, 0u64) == 1u64
+    assert n_ck(0u64, 1u64) == 0u64
+    assert n_ck(0u64, 5u64) == 0u64
+    assert n_ck(2u64, 1u64) == 2u64
+    assert n_ck(4u64, 2u64) == 6u64
+    assert n_ck(33u64, 7u64) == 4_272_048u64
+
+    assert factorial(0u64) == 1u64
+    assert factorial(20u64) == 2_432_902_008_176_640_000u64
+    assert factorial(21u64) == std.u64.MAX
+    assert factorial(100u64) == std.u64.MAX
+}
+
+test "scoring_compare_guesses_saturated" {
+    assert compare_guesses(std.u64.MAX, 20.0, std.u64.MAX, 21.0) == .Less
+    assert compare_guesses(std.u64.MAX, 21.0, std.u64.MAX, 20.0) == .Greater
+    assert compare_guesses(100u64, 2.0, 200u64, 2.3) == .Less
+}
+
+test "scoring_uppercase_variations" {
+    assert uppercase_variations("") == 1u64
+    assert uppercase_variations("a") == 1u64
+    assert uppercase_variations("A") == 2u64
+    assert uppercase_variations("abcdef") == 1u64
+    assert uppercase_variations("Abcdef") == 2u64
+    assert uppercase_variations("abcdeF") == 2u64
+    assert uppercase_variations("ABCDEF") == 2u64
+    assert uppercase_variations("aBcdef") == n_ck(6u64, 1u64)
+    assert uppercase_variations("aBcDef") == n_ck(6u64, 1u64) + n_ck(6u64, 2u64)
+    assert uppercase_variations("ABCDEf") == n_ck(6u64, 1u64)
+    assert uppercase_variations("aBCDEf") == n_ck(6u64, 1u64) + n_ck(6u64, 2u64)
+    assert uppercase_variations("ABCdef") == n_ck(6u64, 1u64) + n_ck(6u64, 2u64) + n_ck(6u64, 3u64)
+}
+
+test "scoring_l33t_variations" {
+    assert l33t_variations("", []) == 1u64
+    assert l33t_variations("a", []) == 1u64
+    assert l33t_variations("4", [L33tSub { subbed: 52u32, unsubbed: 97u32 }]) == 2u64
+    assert l33t_variations("4pple", [L33tSub { subbed: 52u32, unsubbed: 97u32 }]) == 2u64
+    assert l33t_variations("48cet", [
+        L33tSub { subbed: 52u32, unsubbed: 97u32 },
+        L33tSub { subbed: 56u32, unsubbed: 98u32 },
+    ]) == 4u64
+    assert l33t_variations("a4a4aa", [L33tSub { subbed: 52u32, unsubbed: 97u32 }])
+        == n_ck(6u64, 2u64) + n_ck(6u64, 1u64)
+    assert l33t_variations("Aa44aA", [L33tSub { subbed: 52u32, unsubbed: 97u32 }])
+        == n_ck(6u64, 2u64) + n_ck(6u64, 1u64)
+    assert l33t_variations("a44att+", [
+        L33tSub { subbed: 52u32, unsubbed: 97u32 },
+        L33tSub { subbed: 43u32, unsubbed: 116u32 },
+    ]) == (n_ck(4u64, 2u64) + n_ck(4u64, 1u64)) * n_ck(3u64, 1u64)
+}
+
+test "scoring_sequence_regex_date_spatial_patterns" {
+    // Sequence
+    assert estimate_pattern_guesses(.Sequence(SequencePattern { sequence_name: "lower", sequence_space: 26u8, ascending: true }), "ab", 2026i32) == 8u64
+    assert estimate_pattern_guesses(.Sequence(SequencePattern { sequence_name: "upper", sequence_space: 26u8, ascending: true }), "XYZ", 2026i32) == 78u64
+    assert estimate_pattern_guesses(.Sequence(SequencePattern { sequence_name: "digits", sequence_space: 10u8, ascending: true }), "4567", 2026i32) == 40u64
+    assert estimate_pattern_guesses(.Sequence(SequencePattern { sequence_name: "digits", sequence_space: 10u8, ascending: false }), "7654", 2026i32) == 80u64
+    assert estimate_pattern_guesses(.Sequence(SequencePattern { sequence_name: "upper", sequence_space: 26u8, ascending: false }), "ZYX", 2026i32) == 24u64
+
+    // Regex char classes & recent_year
+    assert estimate_pattern_guesses(.Regex(RegexPattern { regex_name: "alpha_lower", regex_match: ["aizocdk"] }), "aizocdk", 2026i32) == 8_031_810_176u64
+    assert estimate_pattern_guesses(.Regex(RegexPattern { regex_name: "alphanumeric", regex_match: ["ag7C8"] }), "ag7C8", 2026i32) == 916_132_832u64
+    assert estimate_pattern_guesses(.Regex(RegexPattern { regex_name: "recent_year", regex_match: ["1972"] }), "1972", 2026i32) == 54u64
+    assert estimate_pattern_guesses(.Regex(RegexPattern { regex_name: "recent_year", regex_match: ["2015"] }), "2015", 2026i32) == 20u64
+
+    // Date
+    assert estimate_pattern_guesses(.Date(DatePattern { separator: "", year: 1923i32, month: 1i8, day: 1i8 }), "1123", 2026i32) == 365u64 * 103u64
+    assert estimate_pattern_guesses(.Date(DatePattern { separator: "/", year: 2010i32, month: 1i8, day: 1i8 }), "1/1/2010", 2026i32) == 365u64 * 20u64 * 4u64
+
+    // Spatial
+    assert estimate_pattern_guesses(.Spatial(SpatialPattern { graph: "qwerty", turns: 1u64, shifted_count: 0u64 }), "zxcvbn", 2026i32) == 94u64 * 4u64 * 5u64
+    assert estimate_pattern_guesses(.Spatial(SpatialPattern { graph: "qwerty", turns: 1u64, shifted_count: 2u64 }), "ZxCvbn", 2026i32) == 94u64 * 4u64 * 5u64 * (n_ck(6u64, 2u64) + n_ck(6u64, 1u64))
+    assert estimate_pattern_guesses(.Spatial(SpatialPattern { graph: "qwerty", turns: 1u64, shifted_count: 6u64 }), "ZXCVBN", 2026i32) == 94u64 * 4u64 * 5u64 * 2u64
+}
+
+// ---------------------------------------------------------------------------
+// 9. Time estimates & CrackTimes tests (`src/time_estimates.rs`)
+// ---------------------------------------------------------------------------
+
+test "time_estimates_password123_doctest_exact" {
+    let e: Entropy = zxcvbn("password123", [])
+    assert e.guesses() == 596u64
+    assert e.score() == .Zero
+    assert e.crack_times().guesses() == 596u64
+    assert e.crack_times().online_throttling_100_per_hour().to_display_str() == "5 hours"
+    assert e.crack_times().online_no_throttling_10_per_second().to_display_str() == "59 seconds"
+    assert e.crack_times().offline_slow_hashing_1e4_per_second().to_display_str() == "less than a second"
+    assert e.crack_times().offline_fast_hashing_1e10_per_second().to_display_str() == "less than a second"
+}
+
+test "time_estimates_saturated_uses_unsaturated_log10" {
+    let ct: CrackTimes = CrackTimes.new_with_log10(std.u64.MAX, 25.0)
+    assert ct.guesses() == std.u64.MAX
+    assert ct.guesses_log10() == 25.0
+    match ct.offline_fast_hashing_1e10_per_second() {
+        .Float(secs) => assert approx_eq(secs, 1e15, 1e3),
+        .Integer(_) => assert false,
+    }
+    match ct.online_throttling_100_per_hour() {
+        .Float(secs) => {
+            assert approx_eq(std.f64.log10(secs), 25.0 + std.f64.log10(36.0), 1e-12)
+            assert ct.online_throttling_100_per_hour().to_display_str() == "centuries"
+        },
+        .Integer(_) => assert false,
+    }
+}
+
+test "time_estimates_score_thresholds_exact" {
+    assert calculate_score(0u64) == .Zero
+    assert calculate_score(1_004u64) == .Zero
+    assert calculate_score(1_005u64) == .One
+    assert calculate_score(1_000_004u64) == .One
+    assert calculate_score(1_000_005u64) == .Two
+    assert calculate_score(100_000_004u64) == .Two
+    assert calculate_score(100_000_005u64) == .Three
+    assert calculate_score(10_000_000_004u64) == .Three
+    assert calculate_score(10_000_000_005u64) == .Four
+    assert calculate_score(std.u64.MAX) == .Four
+}
+
+test "time_estimates_display_all_units" {
+    assert CrackTimeSeconds.Integer(0u64).to_display_str() == "less than a second"
+    assert CrackTimeSeconds.Integer(1u64).to_display_str() == "1 second"
+    assert CrackTimeSeconds.Integer(45u64).to_display_str() == "45 seconds"
+    assert CrackTimeSeconds.Integer(60u64).to_display_str() == "1 minute"
+    assert CrackTimeSeconds.Integer(180u64).to_display_str() == "3 minutes"
+    assert CrackTimeSeconds.Integer(3_600u64).to_display_str() == "1 hour"
+    assert CrackTimeSeconds.Integer(7_200u64).to_display_str() == "2 hours"
+    assert CrackTimeSeconds.Integer(86_400u64).to_display_str() == "1 day"
+    assert CrackTimeSeconds.Integer(172_800u64).to_display_str() == "2 days"
+    assert CrackTimeSeconds.Integer(2_678_400u64).to_display_str() == "1 month"
+    assert CrackTimeSeconds.Integer(32_140_800u64).to_display_str() == "1 year"
+    assert CrackTimeSeconds.Integer(3_214_080_000u64).to_display_str() == "centuries"
+}
+
+// ---------------------------------------------------------------------------
+// 10. Feedback tests (`src/feedback.rs`)
+// ---------------------------------------------------------------------------
+
+test "feedback_top_passwords_and_l33t_warning" {
+    let e1: Entropy = zxcvbn("password", [])
+    assert e1.feedback_val is .Some(f1) && f1.warning() == .Some(.ThisIsATop10Password)
+
+    let e2: Entropy = zxcvbn("test", [])
+    assert e2.feedback_val is .Some(f2) && f2.warning() == .Some(.ThisIsATop100Password)
+
+    let e3: Entropy = zxcvbn("p4ssw0rd", [])
+    assert e3.feedback_val is .Some(f3) && f3.warning() == .Some(.ThisIsSimilarToACommonlyUsedPassword)
+}
+
+test "feedback_display_format_exact" {
+    let fb: Feedback = Feedback {
+        warning_val: .Some(.ThisIsATop10Password),
+        suggestions_val: [.UseAFewWordsAvoidCommonPhrases],
+    }
+    assert fb.to_display_str() == "This is a top-10 common password. Use a few words, avoid common phrases."
+}
+
+test "feedback_warnings_for_spatial_repeat_sequence_year_date_name_word" {
+    let e_sp: Entropy = zxcvbn("qwertyuiop", [])
+    assert e_sp.feedback_val is .Some(_)
+
+    let e_sp2: Entropy = zxcvbn("asdfg", [])
+    assert e_sp2.score() == .Zero
+
+    let e_rep: Entropy = zxcvbn("zzzzzzzz", [])
+    assert e_rep.feedback_val is .Some(f_rep)
+        && f_rep.warning() == .Some(.RepeatsLikeAaaAreEasyToGuess)
+
+    let e_rep2: Entropy = zxcvbn("xyzxyzxyz", [])
+    assert e_rep2.feedback_val is .Some(f_rep2)
+        && f_rep2.warning() == .Some(.RepeatsLikeAbcAbcAreOnlySlightlyHarderToGuess)
+
+    let e_seq: Entropy = zxcvbn("abcdefgh", [])
+    assert e_seq.feedback_val is .Some(f_seq)
+        && f_seq.warning() == .Some(.SequencesLikeAbcAreEasyToGuess)
+
+    let e_yr: Entropy = zxcvbn("2024", [])
+    assert e_yr.feedback_val is .Some(f_yr)
+        && f_yr.warning() == .Some(.RecentYearsAreEasyToGuess)
+
+    let e_dt: Entropy = zxcvbn("2022-05-14", [])
+    assert e_dt.feedback_val is .Some(f_dt)
+        && f_dt.warning() == .Some(.DatesAreOftenEasyToGuess)
+
+    let e_name: Entropy = zxcvbn("smith", [])
+    assert e_name.feedback_val is .Some(f_name)
+        && f_name.warning() == .Some(.NamesAndSurnamesByThemselvesAreEasyToGuess)
+
+    let e_word: Entropy = zxcvbn("elephantine", [])
+    assert e_word.score() <= .Two
+}
+
+test "feedback_absent_for_strong_passwords" {
+    let e: Entropy = zxcvbn("correcthorsebatterystaple", [])
+    assert e.guesses() == 273_500_327_700_640u64
+    assert e.score() == .Four
+    assert e.feedback().is_none()
+}
+
+// ---------------------------------------------------------------------------
+// 11. Fast byte & summary APIs parity with full zxcvbn()
+// ---------------------------------------------------------------------------
+
+test "fast_apis_agree_with_full_zxcvbn" {
+    let samples: [str; 8] = [
+        "",
+        "password123",
+        "TestMeNow!",
+        "hey<123",
+        "08märz2010",
+        "qwertyuiop",
+        "correcthorsebatterystaple",
+        "!QASW@#EDFR$%TGHY^&UJKI*(OL",
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let s: str = samples[i]
+        let full: Entropy = zxcvbn(s, [])
+        let sum: ScoreSummary = estimate_score(s, [])
+        let sc: Score = score_only(s, [])
+        let full_b: Entropy = zxcvbn_bytes(s, [])?
+        let sum_b: ScoreSummary = estimate_score_bytes(s, [])?
+        let sc_b: Score = score_only_bytes(s, [])?
+
+        assert full.guesses() == sum.guesses
+        assert full.score() == sum.score
+        assert full.score() == sc
+        assert full_b.guesses() == full.guesses()
+        assert full_b.score() == full.score()
+        assert sum_b.guesses == full.guesses()
+        assert sum_b.score == full.score()
+        assert sc_b == full.score()
+        i += 1u64
+    }
+}
+
+test "bytes_apis_reject_invalid_utf8" {
+    let bad: [u8; 3] = [0xFFu8, 0xFEu8, 0x41u8]
+    assert (try zxcvbn_bytes(bad, [])).is_err()
+    assert (try estimate_score_bytes(bad, [])).is_err()
+    assert (try score_only_bytes(bad, [])).is_err()
+}
+
+test "score_conversions_and_display" {
+    assert Score.from_u8(0u8) == .Some(.Zero)
+    assert Score.from_u8(1u8) == .Some(.One)
+    assert Score.from_u8(2u8) == .Some(.Two)
+    assert Score.from_u8(3u8) == .Some(.Three)
+    assert Score.from_u8(4u8) == .Some(.Four)
+    assert Score.from_u8(5u8) == .None
+    assert Score.Zero.to_display_str() == "0"
+    assert Score.Four.to_display_str() == "4"
+    assert DictionaryType.Passwords.name() == "passwords"
+    assert DictionaryType.UsTvAndFilm.name() == "us_tv_and_film"
+    assert DictionaryType.UserInputs.name() == "user_inputs"
+}
+
+test "warning_and_suggestion_display_strings_non_empty" {
+    assert Warning.StraightRowsOfKeysAreEasyToGuess.to_display_str().len() > 0u64
+    assert Warning.ShortKeyboardPatternsAreEasyToGuess.to_display_str().len() > 0u64
+    assert Warning.RepeatsLikeAaaAreEasyToGuess.to_display_str().len() > 0u64
+    assert Warning.RepeatsLikeAbcAbcAreOnlySlightlyHarderToGuess.to_display_str().len() > 0u64
+    assert Warning.ThisIsATop10Password.to_display_str().len() > 0u64
+    assert Warning.ThisIsATop100Password.to_display_str().len() > 0u64
+    assert Warning.ThisIsACommonPassword.to_display_str().len() > 0u64
+    assert Warning.ThisIsSimilarToACommonlyUsedPassword.to_display_str().len() > 0u64
+    assert Warning.SequencesLikeAbcAreEasyToGuess.to_display_str().len() > 0u64
+    assert Warning.RecentYearsAreEasyToGuess.to_display_str().len() > 0u64
+    assert Warning.AWordByItselfIsEasyToGuess.to_display_str().len() > 0u64
+    assert Warning.DatesAreOftenEasyToGuess.to_display_str().len() > 0u64
+    assert Warning.NamesAndSurnamesByThemselvesAreEasyToGuess.to_display_str().len() > 0u64
+    assert Warning.CommonNamesAndSurnamesAreEasyToGuess.to_display_str().len() > 0u64
+
+    assert Suggestion.UseAFewWordsAvoidCommonPhrases.to_display_str().len() > 0u64
+    assert Suggestion.NoNeedForSymbolsDigitsOrUppercaseLetters.to_display_str().len() > 0u64
+    assert Suggestion.AddAnotherWordOrTwo.to_display_str().len() > 0u64
+    assert Suggestion.CapitalizationDoesntHelpVeryMuch.to_display_str().len() > 0u64
+    assert Suggestion.AllUppercaseIsAlmostAsEasyToGuessAsAllLowercase.to_display_str().len() > 0u64
+    assert Suggestion.ReversedWordsArentMuchHarderToGuess.to_display_str().len() > 0u64
+    assert Suggestion.PredictableSubstitutionsDontHelpVeryMuch.to_display_str().len() > 0u64
+    assert Suggestion.UseALongerKeyboardPatternWithMoreTurns.to_display_str().len() > 0u64
+    assert Suggestion.AvoidRepeatedWordsAndCharacters.to_display_str().len() > 0u64
+    assert Suggestion.AvoidSequences.to_display_str().len() > 0u64
+    assert Suggestion.AvoidRecentYears.to_display_str().len() > 0u64
+    assert Suggestion.AvoidYearsThatAreAssociatedWithYou.to_display_str().len() > 0u64
+    assert Suggestion.AvoidDatesAndYearsThatAreAssociatedWithYou.to_display_str().len() > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 12. Additional DP, dictionary, matcher, and reference-year parity tests
+// ---------------------------------------------------------------------------
+
+test "dp_empty_matches_falls_back_to_single_bruteforce" {
+    let pw: PwBuf = build_pw_buf("0123456789")
+    let empty_pool: MatchPool = MatchPool {
+        matches: Vec.new<InternalMatch>(),
+        l33t_subs: Vec.new<L33tSub>(),
+    }
+    let res: DpResult = run_dp_on_pool(pw, move empty_pool, 2026i32, true)
+    assert res.winners.len() == 1u64
+    assert res.winners[0u64].kind == KIND_BRUTEFORCE
+    assert res.winners[0u64].i == 0u16 && res.winners[0u64].j == 9u16
+    assert res.guesses == 10_000_000_000u64
+}
+
+test "dp_bruteforce_prefix_suffix_and_infix_wrapping" {
+    let pw: PwBuf = build_pw_buf("0123456789")
+    // Prefix match [0..=5] -> [dict 0..=5, bf 6..=9]
+    let p1: MatchPool = MatchPool {
+        matches: [InternalMatch {
+            i: 0u16, j: 5u16, kind: KIND_DICT, sub_kind: 0u8, flags: 0u8,
+            sub_len: 0u8, sub_start: 0u32, aux0: 1u64, aux1: 0u64, aux_f64: 0.0,
+            cached_guesses: 1u64, cached_log10: 0.0, has_cached: true,
+        }],
+        l33t_subs: Vec.new<L33tSub>(),
+    }
+    let r1: DpResult = run_dp_on_pool(pw, move p1, 2026i32, true)
+    assert r1.winners.len() == 2u64
+    assert r1.winners[0u64].i == 0u16 && r1.winners[0u64].j == 5u16
+    assert r1.winners[1u64].kind == KIND_BRUTEFORCE && r1.winners[1u64].i == 6u16 && r1.winners[1u64].j == 9u16
+
+    // Suffix match [3..=9] -> [bf 0..=2, dict 3..=9]
+    let p2: MatchPool = MatchPool {
+        matches: [InternalMatch {
+            i: 3u16, j: 9u16, kind: KIND_DICT, sub_kind: 0u8, flags: 0u8,
+            sub_len: 0u8, sub_start: 0u32, aux0: 1u64, aux1: 0u64, aux_f64: 0.0,
+            cached_guesses: 1u64, cached_log10: 0.0, has_cached: true,
+        }],
+        l33t_subs: Vec.new<L33tSub>(),
+    }
+    let r2: DpResult = run_dp_on_pool(pw, move p2, 2026i32, true)
+    assert r2.winners.len() == 2u64
+    assert r2.winners[0u64].kind == KIND_BRUTEFORCE && r2.winners[0u64].i == 0u16 && r2.winners[0u64].j == 2u16
+    assert r2.winners[1u64].i == 3u16 && r2.winners[1u64].j == 9u16
+
+    // Infix match [1..=8] -> [bf 0..=0, dict 1..=8, bf 9..=9]
+    let p3: MatchPool = MatchPool {
+        matches: [InternalMatch {
+            i: 1u16, j: 8u16, kind: KIND_DICT, sub_kind: 0u8, flags: 0u8,
+            sub_len: 0u8, sub_start: 0u32, aux0: 1u64, aux1: 0u64, aux_f64: 0.0,
+            cached_guesses: 1u64, cached_log10: 0.0, has_cached: true,
+        }],
+        l33t_subs: Vec.new<L33tSub>(),
+    }
+    let r3: DpResult = run_dp_on_pool(pw, move p3, 2026i32, true)
+    assert r3.winners.len() == 3u64
+    assert r3.winners[0u64].kind == KIND_BRUTEFORCE && r3.winners[0u64].i == 0u16 && r3.winners[0u64].j == 0u16
+    assert r3.winners[1u64].i == 1u16 && r3.winners[1u64].j == 8u16
+    assert r3.winners[2u64].kind == KIND_BRUTEFORCE && r3.winners[2u64].i == 9u16 && r3.winners[2u64].j == 9u16
+}
+
+test "dp_chooses_m0_vs_m1_m2_times_2_factorial" {
+    let pw: PwBuf = build_pw_buf("0123456789")
+    // m0=3 < m1(2)*m2(1)*2! = 4 -> chooses [m0]
+    let p1: MatchPool = MatchPool {
+        matches: [
+            InternalMatch {
+                i: 0u16, j: 9u16, kind: KIND_DICT, sub_kind: 0u8, flags: 0u8,
+                sub_len: 0u8, sub_start: 0u32, aux0: 3u64, aux1: 0u64, aux_f64: 0.0,
+                cached_guesses: 3u64, cached_log10: std.f64.log10(3.0), has_cached: true,
+            },
+            InternalMatch {
+                i: 0u16, j: 3u16, kind: KIND_DICT, sub_kind: 0u8, flags: 0u8,
+                sub_len: 0u8, sub_start: 0u32, aux0: 2u64, aux1: 0u64, aux_f64: 0.0,
+                cached_guesses: 2u64, cached_log10: std.f64.log10(2.0), has_cached: true,
+            },
+            InternalMatch {
+                i: 4u16, j: 9u16, kind: KIND_DICT, sub_kind: 0u8, flags: 0u8,
+                sub_len: 0u8, sub_start: 0u32, aux0: 1u64, aux1: 0u64, aux_f64: 0.0,
+                cached_guesses: 1u64, cached_log10: 0.0, has_cached: true,
+            },
+        ],
+        l33t_subs: Vec.new<L33tSub>(),
+    }
+    let r1: DpResult = run_dp_on_pool(pw, move p1, 2026i32, true)
+    assert r1.guesses == 3u64 && r1.winners.len() == 1u64
+
+    // m0=5 > m1(2)*m2(1)*2! = 4 -> chooses [m1, m2]
+    let p2: MatchPool = MatchPool {
+        matches: [
+            InternalMatch {
+                i: 0u16, j: 9u16, kind: KIND_DICT, sub_kind: 0u8, flags: 0u8,
+                sub_len: 0u8, sub_start: 0u32, aux0: 5u64, aux1: 0u64, aux_f64: 0.0,
+                cached_guesses: 5u64, cached_log10: std.f64.log10(5.0), has_cached: true,
+            },
+            InternalMatch {
+                i: 0u16, j: 3u16, kind: KIND_DICT, sub_kind: 0u8, flags: 0u8,
+                sub_len: 0u8, sub_start: 0u32, aux0: 2u64, aux1: 0u64, aux_f64: 0.0,
+                cached_guesses: 2u64, cached_log10: std.f64.log10(2.0), has_cached: true,
+            },
+            InternalMatch {
+                i: 4u16, j: 9u16, kind: KIND_DICT, sub_kind: 0u8, flags: 0u8,
+                sub_len: 0u8, sub_start: 0u32, aux0: 1u64, aux1: 0u64, aux_f64: 0.0,
+                cached_guesses: 1u64, cached_log10: 0.0, has_cached: true,
+            },
+        ],
+        l33t_subs: Vec.new<L33tSub>(),
+    }
+    let r2: DpResult = run_dp_on_pool(pw, move p2, 2026i32, true)
+    assert r2.guesses == 4u64 && r2.winners.len() == 2u64
+}
+
+test "dp_saturated_bruteforce_preserves_true_log10" {
+    let pw_str: str = "A9!bC8@dE7#fG6\x24hI5%jK4"
+    let pw: PwBuf = build_pw_buf(pw_str)
+    let empty_pool: MatchPool = MatchPool {
+        matches: Vec.new<InternalMatch>(),
+        l33t_subs: Vec.new<L33tSub>(),
+    }
+    let res: DpResult = run_dp_on_pool(pw, move empty_pool, 2026i32, false)
+    assert res.guesses == std.u64.MAX
+    assert approx_eq(res.guesses_log10, 22.0, 1e-12)
+}
+
+test "common_weak_passwords_score_zero" {
+    let weak: [str; 8] = [
+        "123456",
+        "password",
+        "qwerty",
+        "1qaz2wsx",
+        "zxcvbnm",
+        "aaaaaa",
+        "abcdef",
+        "987654",
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert zxcvbn(weak[i], []).score() == .Zero
+        i += 1u64
+    }
+}
+
+test "l33t_ambiguous_chars_1_pipe_7" {
+    // '1' can substitute 'i' or 'l', '7' can substitute 'l' or 't'
+    let e1: Entropy = zxcvbn("1ove7ime", [])
+    assert e1.score() <= .Two
+    let e2: Entropy = zxcvbn("h3110w0r1d", [])
+    assert e2.score() <= .Two
+    let e3: Entropy = zxcvbn("|<3y", [])
+    assert e3.guesses() >= 1u64
+}
+
+test "reference_year_explicit_vs_recent_invariance" {
+    // Distant year 1972 depends on reference year: |1972 - 2026| = 54 vs |1972 - 2030| = 58
+    let e26: Entropy = zxcvbn_with_reference_year("1972-05-14", [], 2026i32)
+    let e30: Entropy = zxcvbn_with_reference_year("1972-05-14", [], 2030i32)
+    assert e30.guesses() > e26.guesses()
+
+    // Recent year 2020 is within MIN_YEAR_SPACE=20 across 2025..=2030
+    let r25: Entropy = zxcvbn_with_reference_year("2020-05-14", [], 2025i32)
+    let r26: Entropy = zxcvbn_with_reference_year("2020-05-14", [], 2026i32)
+    let r28: Entropy = zxcvbn_with_reference_year("2020-05-14", [], 2028i32)
+    let r30: Entropy = zxcvbn_with_reference_year("2020-05-14", [], 2030i32)
+    assert r25.guesses() == r26.guesses()
+    assert r26.guesses() == r28.guesses()
+    assert r28.guesses() == r30.guesses()
+}
+
+test "reversed_dictionary_feedback_suggestion" {
+    let e: Entropy = zxcvbn("drowssap", [])
+    assert e.score() == .Zero
+    if e.feedback_val is .Some(fb) {
+        assert fb.warning() == .Some(.ThisIsSimilarToACommonlyUsedPassword)
+        let has_rev: bool = false
+        let i: u64 = 0u64
+        while i < fb.suggestions_val.len() {
+            if fb.suggestions_val[i] == .ReversedWordsArentMuchHarderToGuess {
+                has_rev = true
+            }
+            i += 1u64
+        }
+        assert has_rev
+    } else {
+        assert false
+    }
+}
+
+test "user_inputs_multibyte_unicode_and_case_folding" {
+    let e: Entropy = zxcvbn("MÜLLER", ["müller"])
+    assert e.score() == .Zero
+    // rank 1 * uppercase_variations("MÜLLER")=2 + additive 1 = 3
+    assert e.guesses() == 3u64
+}
+
+test "repeat_of_dictionary_word_and_base_matches_materialized" {
+    let e: Entropy = zxcvbn("passwordpasswordpassword", [])
+    assert e.score() == .Zero
+    let found_rep: bool = false
+    let k: u64 = 0u64
+    while k < e.sequence_val.len() {
+        match e.sequence_val[k].pattern {
+            .Repeat(rp) => {
+                if rp.base_token == "password" && rp.repeat_count == 3u64 {
+                    assert rp.base_matches.len() == 1u64
+                    found_rep = true
+                }
+            },
+            _ => (),
+        }
+        k += 1u64
+    }
+    assert found_rep
+}
+
+test "spatial_dvorak_and_keypad_scoring_end_to_end" {
+    let e1: Entropy = zxcvbn("aoEP%yIxkjq:", [])
+    assert e1.sequence().len() >= 1u64
+    let e2: Entropy = zxcvbn("/8520", [])
+    assert e2.score() <= .One
+    let e3: Entropy = zxcvbn("159-", [])
+    assert e3.score() <= .One
+}
+
+test "l33t_sub_display_populated_on_l33t_match" {
+    let e: Entropy = zxcvbn("p@ssw0rd", [])
+    assert e.sequence().len() == 1u64
+    match e.sequence_val[0u64].pattern {
+        .Dictionary(dp) => {
+            assert dp.l33t
+            assert dp.matched_word == "password"
+            assert dp.sub.len() == 2u64
+            assert dp.sub_display.is_some()
+        },
+        _ => assert false,
+    }
+}
+
+test "date_no_separator_various_lengths_4_to_8" {
+    assert find_date(omnimatch("1191", []).view_of(), "1191") is .Some(_)
+    assert find_date(omnimatch("11191", []).view_of(), "11191") is .Some(_)
+    assert find_date(omnimatch("111991", []).view_of(), "111991") is .Some(_)
+    assert find_date(omnimatch("1111991", []).view_of(), "1111991") is .Some(_)
+    assert find_date(omnimatch("11111991", []).view_of(), "11111991") is .Some(_)
+}
+
+test "all_six_static_dictionaries_matched_via_omnimatch" {
+    let e_pw: Entropy = zxcvbn("dragon", [])
+    assert e_pw.score() == .Zero
+    let e_en: Entropy = zxcvbn("algorithm", [])
+    assert e_en.score() <= .One
+    let e_fn: Entropy = zxcvbn("jennifer", [])
+    assert e_fn.score() <= .One
+    let e_mn: Entropy = zxcvbn("christopher", [])
+    assert e_mn.score() <= .One
+    let e_sn: Entropy = zxcvbn("williams", [])
+    assert e_sn.score() <= .One
+    let e_tv: Entropy = zxcvbn("you", [])
+    assert e_tv.score() == .Zero
+}
+
+test "strong_random_passphrases_and_symbols_score_four" {
+    assert zxcvbn("Tr0ub4dor&3#9kL!mZ", []).score() == .Four
+    assert zxcvbn("x7#K!m9@pQ2\x24vL8zR4", []).score() == .Four
+    assert zxcvbn("nebula-quartz-velvet-horizon", []).score() == .Four
+}

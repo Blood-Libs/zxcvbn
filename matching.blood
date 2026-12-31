@@ -1,0 +1,1636 @@
+/// All 8 pattern matchers (`dictionary`, `reverse_dictionary`, `l33t`, `spatial`,
+/// `repeat`, `sequence`, `regex`/`recent_year`, `date`) and `omnimatch` with exact
+/// semantic parity against `zxcvbn 3.1.2` (`src/matching/mod.rs`).
+namespace zxcvbn
+
+/// Maximum password length evaluated in Unicode scalars (DoS guard matching `zxcvbn 3.1.2`).
+pub const MAX_PASSWORD_CHARS: u64 = 100u64
+
+/// Internal match pattern discriminants.
+priv const KIND_DICT: u8 = 0u8
+priv const KIND_SPATIAL: u8 = 1u8
+priv const KIND_REPEAT: u8 = 2u8
+priv const KIND_SEQUENCE: u8 = 3u8
+priv const KIND_REGEX: u8 = 4u8
+priv const KIND_DATE: u8 = 5u8
+priv const KIND_BRUTEFORCE: u8 = 6u8
+
+/// Internal sequence class discriminants.
+priv const SEQ_LOWER: u8 = 0u8
+priv const SEQ_UPPER: u8 = 1u8
+priv const SEQ_DIGITS: u8 = 2u8
+priv const SEQ_UNICODE: u8 = 3u8
+
+/// Internal dictionary flag bits.
+priv const FLAG_REVERSED: u8 = 1u8
+priv const FLAG_L33T: u8 = 2u8
+
+/// Internal regex kind discriminant (`0 = recent_year`).
+priv const REGEX_RECENT_YEAR: u8 = 0u8
+
+/// Maximum absolute code point delta for sequence matching.
+priv const MAX_DELTA: i32 = 5i32
+
+/// Minimum and maximum calendar years accepted by `DateMatch`.
+priv const DATE_MIN_YEAR: u32 = 1000u32
+priv const DATE_MAX_YEAR: u32 = 2050u32
+
+/// Stack-resident decoded password buffer (up to 100 Unicode scalars, zero heap allocs).
+/// Non-`Copy` so parameters borrow by reference without copying 1.7 KiB on every call.
+priv struct PwBuf {
+    pub chars: [u32; 100]
+    pub lower_chars: [u32; 100]
+    pub lower_ascii: [u8; 100]
+    pub char_starts: [u64; 101]
+    pub len: u64
+    pub is_ascii: bool
+}
+
+/// Sanitized lowercased user-input entry.
+priv struct UserInputEntry {
+    pub lower_chars: Vec<u32>
+    pub rank: u64
+}
+
+/// Compact zero-allocation internal match record used during matching and DP.
+@derive(Copy)
+priv struct InternalMatch {
+    pub i: u16
+    pub j: u16
+    pub kind: u8
+    pub sub_kind: u8
+    pub flags: u8
+    pub sub_len: u8
+    pub sub_start: u32
+    pub aux0: u64
+    pub aux1: u64
+    pub aux_f64: f64
+    pub cached_guesses: u64
+    pub cached_log10: f64
+    pub has_cached: bool
+}
+
+/// Compact stack-resident l33t substitution map (at most 12 ASCII pairs).
+@derive(Copy)
+priv struct L33tMap {
+    pub keys: [u8; 12]
+    pub vals: [u8; 12]
+    pub len: u8
+}
+
+/// Pool holding internal match records and active l33t substitution pairs.
+priv struct MatchPool {
+    pub matches: Vec<InternalMatch>
+    pub l33t_subs: Vec<L33tSub>
+}
+
+// ---------------------------------------------------------------------------
+// Unicode scalar helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn is_valid_scalar(c: u32) -> bool {
+    c < 1_114_112u32 && (c < 55_296u32 || c > 57_343u32)
+}
+
+/// Whether Unicode scalar `c` is uppercase (matching Rust `char::is_uppercase` for practical text).
+@inline
+pub fn is_scalar_upper(c: u32) -> bool {
+    if c < 128u32 {
+        c >= 65u32 && c <= 90u32
+    } else if is_valid_scalar(c) {
+        let ch: std.text.Char = std.text.Char(c)
+        std.text.lower_char(ch) != ch
+    } else {
+        false
+    }
+}
+
+/// Whether Unicode scalar `c` is lowercase (matching Rust `char::is_lowercase` for practical text).
+@inline
+pub fn is_scalar_lower(c: u32) -> bool {
+    if c < 128u32 {
+        c >= 97u32 && c <= 122u32
+    } else if c == 0xDFu32 {
+        true
+    } else if is_valid_scalar(c) {
+        let ch: std.text.Char = std.text.Char(c)
+        std.text.upper_char(ch) != ch
+    } else {
+        false
+    }
+}
+
+/// Simple lowercase mapping for a Unicode scalar.
+@inline
+pub fn scalar_to_lower(c: u32) -> u32 {
+    if c < 128u32 {
+        if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }
+    } else if is_valid_scalar(c) {
+        std.text.lower_char(std.text.Char(c))
+    } else {
+        c
+    }
+}
+
+@inline(always)
+priv fn is_ascii_digit_u32(c: u32) -> bool {
+    c >= 48u32 && c <= 57u32
+}
+
+@inline
+priv fn is_date_sep_scalar(c: u32) -> bool {
+    if c < 128u32 {
+        c == 47u32
+            || c == 92u32
+            || c == 95u32
+            || c == 46u32
+            || c == 45u32
+            || c == 32u32
+            || (c >= 9u32 && c <= 13u32)
+    } else {
+        c == 0x85u32
+            || c == 0xA0u32
+            || c == 0x1680u32
+            || (c >= 0x2000u32 && c <= 0x200Au32)
+            || c == 0x2028u32
+            || c == 0x2029u32
+            || c == 0x202Fu32
+            || c == 0x205Fu32
+            || c == 0x3000u32
+    }
+}
+
+@inline(always)
+priv fn dict_type_to_u8(d: DictionaryType) -> u8 {
+    match d {
+        .Passwords => 0u8,
+        .English => 1u8,
+        .FemaleNames => 2u8,
+        .MaleNames => 3u8,
+        .Surnames => 4u8,
+        .UsTvAndFilm => 5u8,
+        .UserInputs => 6u8,
+    }
+}
+
+@inline(always)
+priv fn u8_to_dict_type(v: u8) -> DictionaryType {
+    if v == 0u8 {
+        .Passwords
+    } else if v == 1u8 {
+        .English
+    } else if v == 2u8 {
+        .FemaleNames
+    } else if v == 3u8 {
+        .MaleNames
+    } else if v == 4u8 {
+        .Surnames
+    } else if v == 5u8 {
+        .UsTvAndFilm
+    } else {
+        .UserInputs
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Password & user_inputs preparation
+// ---------------------------------------------------------------------------
+
+/// Decodes up to 100 Unicode scalars from raw UTF-8 `bytes` into a stack-resident [[PwBuf]],
+/// validating UTF-8 of the full slice once with zero heap allocations.
+priv fn build_pw_buf_bytes(bytes: [u8]) -> PwBuf fails { std.Malformed } {
+    std.bytes.validate_utf8(bytes)?
+    let chars: [u32; 100] = [0u32; 100]
+    let lower_chars: [u32; 100] = [0u32; 100]
+    let lower_ascii: [u8; 100] = [255u8; 100]
+    let char_starts: [u64; 101] = [0u64; 101]
+    let blen: u64 = bytes.len()
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    let is_ascii: bool = true
+
+    while at < blen && count < MAX_PASSWORD_CHARS {
+        char_starts[count] = at
+        let b0: u8 = bytes[at]
+        if b0 < 128u8 {
+            let c: u32 = b0.to_u32()
+            let lc: u8 = if b0 >= 65u8 && b0 <= 90u8 { b0 + 32u8 } else { b0 }
+            chars[count] = c
+            lower_chars[count] = lc.to_u32()
+            lower_ascii[count] = lc
+            at += 1u64
+        } else {
+            is_ascii = false
+            let c: u32 = 0u32
+            let step: u64 = 1u64
+            if b0 < 224u8 {
+                c = ((b0.to_u32() & 31u32) << 6u32) | (bytes[at + 1u64].to_u32() & 63u32)
+                step = 2u64
+            } else if b0 < 240u8 {
+                c = ((b0.to_u32() & 15u32) << 12u32)
+                    | ((bytes[at + 1u64].to_u32() & 63u32) << 6u32)
+                    | (bytes[at + 2u64].to_u32() & 63u32)
+                step = 3u64
+            } else {
+                c = ((b0.to_u32() & 7u32) << 18u32)
+                    | ((bytes[at + 1u64].to_u32() & 63u32) << 12u32)
+                    | ((bytes[at + 2u64].to_u32() & 63u32) << 6u32)
+                    | (bytes[at + 3u64].to_u32() & 63u32)
+                step = 4u64
+            }
+            let lc: u32 = scalar_to_lower(c)
+            chars[count] = c
+            lower_chars[count] = lc
+            lower_ascii[count] = if lc < 128u32 { lc.to_u8() } else { 255u8 }
+            at += step
+        }
+        count += 1u64
+    }
+    char_starts[count] = at
+
+    PwBuf {
+        chars: chars,
+        lower_chars: lower_chars,
+        lower_ascii: lower_ascii,
+        char_starts: char_starts,
+        len: count,
+        is_ascii: is_ascii,
+    }
+}
+
+/// Decodes up to 100 Unicode scalars from `password` into a stack-resident [[PwBuf]].
+priv fn build_pw_buf(password: str) -> PwBuf {
+    let chars: [u32; 100] = [0u32; 100]
+    let lower_chars: [u32; 100] = [0u32; 100]
+    let lower_ascii: [u8; 100] = [255u8; 100]
+    let char_starts: [u64; 101] = [0u64; 101]
+    let bytes: [u8] = password
+    let blen: u64 = bytes.len()
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    let is_ascii: bool = true
+
+    while at < blen && count < MAX_PASSWORD_CHARS {
+        char_starts[count] = at
+        let b0: u8 = bytes[at]
+        if b0 < 128u8 {
+            let c: u32 = b0.to_u32()
+            let lc: u8 = if b0 >= 65u8 && b0 <= 90u8 { b0 + 32u8 } else { b0 }
+            chars[count] = c
+            lower_chars[count] = lc.to_u32()
+            lower_ascii[count] = lc
+            at += 1u64
+        } else {
+            is_ascii = false
+            let d: std.text.Decoded = std.text.decode_char(password, at)
+            let c: u32 = d.c
+            let lc: u32 = scalar_to_lower(c)
+            chars[count] = c
+            lower_chars[count] = lc
+            lower_ascii[count] = if lc < 128u32 { lc.to_u8() } else { 255u8 }
+            at += d.len
+        }
+        count += 1u64
+    }
+    char_starts[count] = at
+
+    PwBuf {
+        chars: chars,
+        lower_chars: lower_chars,
+        lower_ascii: lower_ascii,
+        char_starts: char_starts,
+        len: count,
+        is_ascii: is_ascii,
+    }
+}
+
+/// Builds a sub-[[PwBuf]] directly from `src.chars[start..start + sub_len]` (used by `RepeatMatch`).
+priv fn build_sub_pw_buf(src: PwBuf, start: u64, sub_len: u64) -> PwBuf {
+    let chars: [u32; 100] = [0u32; 100]
+    let lower_chars: [u32; 100] = [0u32; 100]
+    let lower_ascii: [u8; 100] = [255u8; 100]
+    let char_starts: [u64; 101] = [0u64; 101]
+    let is_ascii: bool = true
+    let k: u64 = 0u64
+    while k < sub_len {
+        let c: u32 = src.chars[start + k]
+        let lc: u32 = src.lower_chars[start + k]
+        chars[k] = c
+        lower_chars[k] = lc
+        lower_ascii[k] = src.lower_ascii[start + k]
+        if c >= 128u32 {
+            is_ascii = false
+        }
+        k += 1u64
+    }
+    PwBuf {
+        chars: chars,
+        lower_chars: lower_chars,
+        lower_ascii: lower_ascii,
+        char_starts: char_starts,
+        len: sub_len,
+        is_ascii: is_ascii,
+    }
+}
+
+priv fn scalars_eq(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Sanitizes caller-supplied `user_inputs` into lowercased deduplicated entries
+/// keeping the last 1-based rank on duplicate keys (exact `HashMap::from_iter` parity).
+priv fn sanitize_user_inputs(user_inputs: [str]) -> Vec<UserInputEntry> {
+    if user_inputs.len() == 0u64 {
+        return Vec.new<UserInputEntry>()
+    }
+    let entries: Vec<UserInputEntry> = Vec.with_capacity<UserInputEntry>(user_inputs.len())
+    let idx: u64 = 0u64
+    while idx < user_inputs.len() {
+        let s: str = user_inputs[idx]
+        let rank: u64 = idx + 1u64
+        let sc: Vec<u32> = Vec.with_capacity<u32>(s.len())
+        let at: u64 = 0u64
+        let blen: u64 = s.len()
+        while at < blen {
+            let d: std.text.Decoded = std.text.decode_char(s, at)
+            sc.push(scalar_to_lower(d.c))
+            at += d.len
+        }
+        let found: bool = false
+        let e: u64 = 0u64
+        while e < entries.len() {
+            if scalars_eq(entries[e].lower_chars.view_of(), sc.view_of()) {
+                entries[e].rank = rank
+                found = true
+                break
+            }
+            e += 1u64
+        }
+        if !found {
+            entries.push(UserInputEntry {
+                lower_chars: move sc,
+                rank: rank,
+            })
+        }
+        idx += 1u64
+    }
+    entries
+}
+
+/// Reconstructs a substring from Unicode scalar slice `chars[start..end]`.
+priv fn scalars_to_str(chars: [u32; 100], start: u64, end: u64) -> str {
+    let out: str = ""
+    let k: u64 = start
+    while k < end {
+        out.push_scalar(chars[k])
+        k += 1u64
+    }
+    out
+}
+
+/// Reconstructs a reversed substring from `chars[start..end]`.
+priv fn scalars_rev_to_str(chars: [u32; 100], start: u64, end: u64) -> str {
+    let out: str = ""
+    let k: u64 = end
+    while k > start {
+        k -= 1u64
+        out.push_scalar(chars[k])
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. DictionaryMatch (static 6 dictionaries + user_inputs)
+// ---------------------------------------------------------------------------
+
+priv fn match_static_dict_into(
+    lower_ascii: [u8; 100],
+    len: u64,
+    reversed: bool,
+    mut pool: MatchPool,
+) {
+    let flags: u8 = if reversed { FLAG_REVERSED } else { 0u8 }
+    let i: u64 = 0u64
+    while i < len {
+        let b0: u8 = lower_ascii[i]
+        if b0 == 255u8 {
+            i += 1u64
+            continue
+        }
+        // Length 1: only 'i' (105u8) -> UsTvAndFilm rank 2
+        if b0 == 105u8 {
+            let mi: u16 = if reversed { (len - 1u64 - i).to_u16() } else { i.to_u16() }
+            pool.matches.push(InternalMatch {
+                i: mi,
+                j: mi,
+                kind: KIND_DICT,
+                sub_kind: 5u8,
+                flags: flags,
+                sub_len: 0u8,
+                sub_start: 0u32,
+                aux0: 2u64,
+                aux1: 0u64,
+                aux_f64: 0.0,
+                cached_guesses: 0u64,
+                cached_log10: 0.0,
+                has_cached: false,
+            })
+        }
+        if i + 1u64 < len {
+            let k0: u64 = static_byte_bucket(b0)
+            if k0 != 255u64 {
+                let b1: u8 = lower_ascii[i + 1u64]
+                let k1: u64 = static_byte_bucket(b1)
+                if k1 != 255u64 {
+                    let max_l: u64 = static_prefix2_max_len(k0, k1)
+                    if max_l >= 2u64 {
+                        let rem: u64 = len - i
+                        let lim: u64 = if rem < max_l { rem } else { max_l }
+                        let l: u64 = 2u64
+                        while l <= lim {
+                            if static_byte_bucket(lower_ascii[i + l - 1u64]) == 255u64 {
+                                break
+                            }
+                            if lookup_static_range(lower_ascii, i, l) is .Some(hit) {
+                                let j_pos: u64 = i + l - 1u64
+                                let mi: u16 = if reversed { (len - 1u64 - j_pos).to_u16() } else { i.to_u16() }
+                                let mj: u16 = if reversed { (len - 1u64 - i).to_u16() } else { j_pos.to_u16() }
+                                pool.matches.push(InternalMatch {
+                                    i: mi,
+                                    j: mj,
+                                    kind: KIND_DICT,
+                                    sub_kind: dict_type_to_u8(hit.dict),
+                                    flags: flags,
+                                    sub_len: 0u8,
+                                    sub_start: 0u32,
+                                    aux0: hit.rank,
+                                    aux1: 0u64,
+                                    aux_f64: 0.0,
+                                    cached_guesses: 0u64,
+                                    cached_log10: 0.0,
+                                    has_cached: false,
+                                })
+                            }
+                            l += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn match_user_inputs_into(
+    lower_chars: [u32; 100],
+    len: u64,
+    user_inputs: [UserInputEntry],
+    reversed: bool,
+    mut pool: MatchPool,
+) {
+    if user_inputs.len() == 0u64 {
+        return
+    }
+    let flags: u8 = if reversed { FLAG_REVERSED } else { 0u8 }
+    let u: u64 = 0u64
+    while u < user_inputs.len() {
+        let ulen: u64 = user_inputs[u].lower_chars.len()
+        if ulen > 0u64 && ulen <= len {
+            let max_i: u64 = len - ulen
+            let i: u64 = 0u64
+            while i <= max_i {
+                let eq: bool = true
+                let k: u64 = 0u64
+                while k < ulen {
+                    if lower_chars[i + k] != user_inputs[u].lower_chars[k] {
+                        eq = false
+                        break
+                    }
+                    k += 1u64
+                }
+                if eq {
+                    let j_pos: u64 = i + ulen - 1u64
+                    let mi: u16 = if reversed { (len - 1u64 - j_pos).to_u16() } else { i.to_u16() }
+                    let mj: u16 = if reversed { (len - 1u64 - i).to_u16() } else { j_pos.to_u16() }
+                    pool.matches.push(InternalMatch {
+                        i: mi,
+                        j: mj,
+                        kind: KIND_DICT,
+                        sub_kind: 6u8,
+                        flags: flags,
+                        sub_len: 0u8,
+                        sub_start: 0u32,
+                        aux0: user_inputs[u].rank,
+                        aux1: 0u64,
+                        aux_f64: 0.0,
+                        cached_guesses: 0u64,
+                        cached_log10: 0.0,
+                        has_cached: false,
+                    })
+                }
+                i += 1u64
+            }
+        }
+        u += 1u64
+    }
+}
+
+priv fn match_dictionary(pw: PwBuf, user_inputs: [UserInputEntry], mut pool: MatchPool) {
+    match_static_dict_into(pw.lower_ascii, pw.len, false, mut pool)
+    match_user_inputs_into(pw.lower_chars, pw.len, user_inputs, false, mut pool)
+}
+
+// ---------------------------------------------------------------------------
+// 2. ReverseDictionaryMatch
+// ---------------------------------------------------------------------------
+
+priv fn match_reverse_dictionary(pw: PwBuf, user_inputs: [UserInputEntry], mut pool: MatchPool) {
+    if pw.len == 0u64 {
+        return
+    }
+    let rev_ascii: [u8; 100] = [255u8; 100]
+    let k: u64 = 0u64
+    while k < pw.len {
+        rev_ascii[k] = pw.lower_ascii[pw.len - 1u64 - k]
+        k += 1u64
+    }
+    match_static_dict_into(rev_ascii, pw.len, true, mut pool)
+
+    if user_inputs.len() > 0u64 {
+        let rev_chars: [u32; 100] = [0u32; 100]
+        let m: u64 = 0u64
+        while m < pw.len {
+            rev_chars[m] = pw.lower_chars[pw.len - 1u64 - m]
+            m += 1u64
+        }
+        match_user_inputs_into(rev_chars, pw.len, user_inputs, true, mut pool)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. L33tMatch
+// ---------------------------------------------------------------------------
+
+priv const L33T_LETTERS: [u8; 12] = [
+    97u8, 98u8, 99u8, 101u8, 103u8, 105u8, 108u8, 111u8, 115u8, 116u8, 120u8, 122u8
+]
+// Flat substitution chars for each of the 12 letters (lengths in L33T_COUNTS)
+priv const L33T_SUBS: [u8; 23] = [
+    52u8, 64u8,                   // a: '4', '@'
+    56u8,                         // b: '8'
+    40u8, 123u8, 91u8, 60u8,      // c: '(', '{', '[', '<'
+    51u8,                         // e: '3'
+    54u8, 57u8,                   // g: '6', '9'
+    49u8, 33u8, 124u8,            // i: '1', '!', '|'
+    49u8, 124u8, 55u8,            // l: '1', '|', '7'
+    48u8,                         // o: '0'
+    36u8, 53u8,                   // s: '$', '5'
+    43u8, 55u8,                   // t: '+', '7'
+    37u8,                         // x: '%'
+    50u8,                         // z: '2'
+]
+priv const L33T_OFFSETS: [u8; 12] = [0u8, 2u8, 3u8, 7u8, 8u8, 10u8, 13u8, 16u8, 17u8, 19u8, 21u8, 22u8]
+priv const L33T_COUNTS: [u8; 12] = [2u8, 1u8, 4u8, 1u8, 2u8, 3u8, 3u8, 1u8, 2u8, 2u8, 1u8, 1u8]
+
+priv fn l33t_map_empty() -> L33tMap {
+    L33tMap { keys: [0u8; 12], vals: [0u8; 12], len: 0u8 }
+}
+
+/// Inserts or replaces `(k, v)` keeping `keys` sorted ascending for O(1) dedup.
+priv fn l33t_map_set(m0: L33tMap, k: u8, v: u8) -> L33tMap {
+    let m: L33tMap = m0
+    let n: u64 = m.len.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        if m.keys[i] == k {
+            m.vals[i] = v
+            return m
+        }
+        if m.keys[i] > k {
+            break
+        }
+        i += 1u64
+    }
+    if n < 12u64 {
+        let j: u64 = n
+        while j > i {
+            m.keys[j] = m.keys[j - 1u64]
+            m.vals[j] = m.vals[j - 1u64]
+            j -= 1u64
+        }
+        m.keys[i] = k
+        m.vals[i] = v
+        m.len = (n + 1u64).to_u8()
+    }
+    m
+}
+
+priv fn l33t_map_contains_key(m: L33tMap, k: u8) -> bool {
+    let n: u64 = m.len.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        if m.keys[i] == k {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn l33t_map_eq(a: L33tMap, b: L33tMap) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    let n: u64 = a.len.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        if a.keys[i] != b.keys[i] || a.vals[i] != b.vals[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn push_unique_l33t_map(mut list: Vec<L33tMap>, m: L33tMap) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if l33t_map_eq(list[i], m) {
+            return
+        }
+        i += 1u64
+    }
+    list.push(m)
+}
+
+priv fn enumerate_l33t_maps(pw: PwBuf) -> Vec<L33tMap> {
+    // 128-bit bitset of ASCII chars present in password
+    let lo_mask: u64 = 0u64
+    let hi_mask: u64 = 0u64
+    let k: u64 = 0u64
+    while k < pw.len {
+        let c: u32 = pw.chars[k]
+        if c < 64u32 {
+            lo_mask = lo_mask | (1u64 << c.to_u64())
+        } else if c < 128u32 {
+            hi_mask = hi_mask | (1u64 << (c - 64u32).to_u64())
+        }
+        k += 1u64
+    }
+
+    // Collect relevant letters & subs
+    let rel_letters: [u8; 12] = [0u8; 12]
+    let rel_subs: [u8; 23] = [0u8; 23]
+    let rel_off: [u8; 12] = [0u8; 12]
+    let rel_cnt: [u8; 12] = [0u8; 12]
+    let num_rel: u64 = 0u64
+    let sub_pos: u64 = 0u64
+
+    let li: u64 = 0u64
+    while li < 12u64 {
+        let off: u64 = L33T_OFFSETS[li].to_u64()
+        let cnt: u64 = L33T_COUNTS[li].to_u64()
+        let found_cnt: u64 = 0u64
+        let start_pos: u64 = sub_pos
+        let si: u64 = 0u64
+        while si < cnt {
+            let sc: u8 = L33T_SUBS[off + si]
+            let present: bool = if sc < 64u8 {
+                ((lo_mask >> sc.to_u64()) & 1u64) != 0u64
+            } else {
+                ((hi_mask >> (sc - 64u8).to_u64()) & 1u64) != 0u64
+            }
+            if present {
+                rel_subs[sub_pos] = sc
+                sub_pos += 1u64
+                found_cnt += 1u64
+            }
+            si += 1u64
+        }
+        if found_cnt > 0u64 {
+            rel_letters[num_rel] = L33T_LETTERS[li]
+            rel_off[num_rel] = start_pos.to_u8()
+            rel_cnt[num_rel] = found_cnt.to_u8()
+            num_rel += 1u64
+        }
+        li += 1u64
+    }
+
+    if num_rel == 0u64 {
+        return Vec.new<L33tMap>()
+    }
+
+    let subs: Vec<L33tMap> = Vec.with_capacity<L33tMap>(8u64)
+    subs.push(l33t_map_empty())
+
+    let r: u64 = 0u64
+    while r < num_rel {
+        let letter: u8 = rel_letters[r]
+        let off: u64 = rel_off[r].to_u64()
+        let cnt: u64 = rel_cnt[r].to_u64()
+        let next: Vec<L33tMap> = Vec.with_capacity<L33tMap>(subs.len() * cnt)
+        let si: u64 = 0u64
+        while si < cnt {
+            let sc: u8 = rel_subs[off + si]
+            let m_i: u64 = 0u64
+            while m_i < subs.len() {
+                let cur: L33tMap = subs[m_i]
+                if l33t_map_contains_key(cur, sc) {
+                    push_unique_l33t_map(mut next, cur)
+                    push_unique_l33t_map(mut next, l33t_map_set(cur, sc, letter))
+                } else {
+                    push_unique_l33t_map(mut next, l33t_map_set(cur, sc, letter))
+                }
+                m_i += 1u64
+            }
+            si += 1u64
+        }
+        subs = move next
+        r += 1u64
+    }
+    subs
+}
+
+priv fn emit_l33t_hit(
+    pw: PwBuf,
+    sub_lower_chars: [u32; 100],
+    sub: L33tMap,
+    i: u64,
+    j: u64,
+    dict_id: u8,
+    rank: u64,
+    mut pool: MatchPool,
+) {
+    // Only return matches that contain at least one actual substitution (token.to_lowercase() != matched_word)
+    let changed: bool = false
+    let t: u64 = i
+    while t <= j {
+        if pw.lower_chars[t] != sub_lower_chars[t] {
+            changed = true
+            break
+        }
+        t += 1u64
+    }
+    if !changed {
+        return
+    }
+    let sub_start: u32 = pool.l33t_subs.len().to_u32()
+    let sub_len: u8 = 0u8
+    let s_i: u64 = 0u64
+    let sn: u64 = sub.len.to_u64()
+    while s_i < sn {
+        let sc: u32 = sub.keys[s_i].to_u32()
+        let in_tok: bool = false
+        let p: u64 = i
+        while p <= j {
+            if pw.chars[p] == sc {
+                in_tok = true
+                break
+            }
+            p += 1u64
+        }
+        if in_tok {
+            pool.l33t_subs.push(L33tSub {
+                subbed: sc,
+                unsubbed: sub.vals[s_i].to_u32(),
+            })
+            sub_len += 1u8
+        }
+        s_i += 1u64
+    }
+    pool.matches.push(InternalMatch {
+        i: i.to_u16(),
+        j: j.to_u16(),
+        kind: KIND_DICT,
+        sub_kind: dict_id,
+        flags: FLAG_L33T,
+        sub_len: sub_len,
+        sub_start: sub_start,
+        aux0: rank,
+        aux1: 0u64,
+        aux_f64: 0.0,
+        cached_guesses: 0u64,
+        cached_log10: 0.0,
+        has_cached: false,
+    })
+}
+
+priv fn match_l33t(pw: PwBuf, user_inputs: [UserInputEntry], mut pool: MatchPool) {
+    let subs: Vec<L33tMap> = enumerate_l33t_maps(pw)
+    if subs.len() == 0u64 {
+        return
+    }
+    let sub_ascii: [u8; 100] = [255u8; 100]
+    let sub_lower_chars: [u32; 100] = [0u32; 100]
+
+    let s_idx: u64 = 0u64
+    while s_idx < subs.len() {
+        let sub: L33tMap = subs[s_idx]
+        if sub.len == 0u8 {
+            break
+        }
+        // Build lookup table for fast O(1) translation
+        let tr: [u8; 128] = [0u8; 128]
+        let p: u64 = 0u64
+        while p < sub.len.to_u64() {
+            tr[sub.keys[p].to_u64()] = sub.vals[p]
+            p += 1u64
+        }
+        let k: u64 = 0u64
+        while k < pw.len {
+            let c: u32 = pw.chars[k]
+            if c < 128u32 {
+                let mapped: u8 = tr[c.to_u64()]
+                if mapped != 0u8 {
+                    sub_ascii[k] = mapped
+                    sub_lower_chars[k] = mapped.to_u32()
+                } else {
+                    sub_ascii[k] = pw.lower_ascii[k]
+                    sub_lower_chars[k] = pw.lower_chars[k]
+                }
+            } else {
+                sub_ascii[k] = 255u8
+                sub_lower_chars[k] = pw.lower_chars[k]
+            }
+            k += 1u64
+        }
+
+        // Static dictionary scan on translated password
+        let i: u64 = 0u64
+        while i < pw.len {
+            let b0: u8 = sub_ascii[i]
+            if b0 == 255u8 {
+                i += 1u64
+                continue
+            }
+            if b0 == 105u8 {
+                emit_l33t_hit(pw, sub_lower_chars, sub, i, i, 5u8, 2u64, mut pool)
+            }
+            if i + 1u64 < pw.len {
+                let k0: u64 = static_byte_bucket(b0)
+                if k0 != 255u64 {
+                    let b1: u8 = sub_ascii[i + 1u64]
+                    let k1: u64 = static_byte_bucket(b1)
+                    if k1 != 255u64 {
+                        let max_l: u64 = static_prefix2_max_len(k0, k1)
+                        if max_l >= 2u64 {
+                            let rem: u64 = pw.len - i
+                            let lim: u64 = if rem < max_l { rem } else { max_l }
+                            let l: u64 = 2u64
+                            while l <= lim {
+                                if static_byte_bucket(sub_ascii[i + l - 1u64]) == 255u64 {
+                                    break
+                                }
+                                if lookup_static_range(sub_ascii, i, l) is .Some(hit) {
+                                    emit_l33t_hit(
+                                        pw,
+                                        sub_lower_chars,
+                                        sub,
+                                        i,
+                                        i + l - 1u64,
+                                        dict_type_to_u8(hit.dict),
+                                        hit.rank,
+                                        mut pool,
+                                    )
+                                }
+                                l += 1u64
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1u64
+        }
+
+        // User inputs scan on translated password
+        let u: u64 = 0u64
+        while u < user_inputs.len() {
+            let ulen: u64 = user_inputs[u].lower_chars.len()
+            if ulen > 0u64 && ulen <= pw.len {
+                let max_i: u64 = pw.len - ulen
+                let ui: u64 = 0u64
+                while ui <= max_i {
+                    let eq: bool = true
+                    let uk: u64 = 0u64
+                    while uk < ulen {
+                        if sub_lower_chars[ui + uk] != user_inputs[u].lower_chars[uk] {
+                            eq = false
+                            break
+                        }
+                        uk += 1u64
+                    }
+                    if eq {
+                        emit_l33t_hit(
+                            pw,
+                            sub_lower_chars,
+                            sub,
+                            ui,
+                            ui + ulen - 1u64,
+                            6u8,
+                            user_inputs[u].rank,
+                            mut pool,
+                        )
+                    }
+                    ui += 1u64
+                }
+            }
+            u += 1u64
+        }
+        s_idx += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. SpatialMatch (QWERTY, DVORAK, keypad, mac_keypad)
+// ---------------------------------------------------------------------------
+
+priv fn match_spatial_graph(pw: PwBuf, graph_id: u8, mut pool: MatchPool) {
+    if pw.len <= 2u64 {
+        return
+    }
+    let is_keyboard: bool = graph_id == GRAPH_QWERTY || graph_id == GRAPH_DVORAK
+    let i: u64 = 0u64
+    while i + 1u64 < pw.len {
+        let j: u64 = i + 1u64
+        let last_dir: i32 = -1i32
+        let turns: u64 = 0u64
+        let shifted: u64 = if is_keyboard && is_shifted_char(pw.chars[i]) { 1u64 } else { 0u64 }
+        while true {
+            let prev: u32 = pw.chars[j - 1u64]
+            let found: bool = false
+            if j < pw.len {
+                let cur: u32 = pw.chars[j]
+                let adj: i32 = graph_adjacency(graph_id, prev, cur)
+                if adj >= 0i32 {
+                    found = true
+                    let dir: i32 = adj >> 1i32
+                    if (adj & 1i32) != 0i32 {
+                        shifted += 1u64
+                    }
+                    if last_dir != dir {
+                        turns += 1u64
+                        last_dir = dir
+                    }
+                }
+            }
+            if found {
+                j += 1u64
+            } else {
+                if j - i > 2u64 {
+                    pool.matches.push(InternalMatch {
+                        i: i.to_u16(),
+                        j: (j - 1u64).to_u16(),
+                        kind: KIND_SPATIAL,
+                        sub_kind: graph_id,
+                        flags: 0u8,
+                        sub_len: 0u8,
+                        sub_start: 0u32,
+                        aux0: turns,
+                        aux1: shifted,
+                        aux_f64: 0.0,
+                        cached_guesses: 0u64,
+                        cached_log10: 0.0,
+                        has_cached: false,
+                    })
+                }
+                i = j
+                break
+            }
+        }
+    }
+}
+
+priv fn match_spatial(pw: PwBuf, mut pool: MatchPool) {
+    match_spatial_graph(pw, GRAPH_QWERTY, mut pool)
+    match_spatial_graph(pw, GRAPH_DVORAK, mut pool)
+    match_spatial_graph(pw, GRAPH_KEYPAD, mut pool)
+    match_spatial_graph(pw, GRAPH_MAC_KEYPAD, mut pool)
+}
+
+// ---------------------------------------------------------------------------
+// 5. RepeatMatch (exact equivalence to fancy-regex (.+)\1+ / (.+?)\1+ / ^(.+?)\1+$)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct RepeatSpan {
+    pub found: bool
+    pub start: u64
+    pub end: u64
+    pub period: u64
+}
+
+priv fn chars_eq_span(chars: [u32; 100], a: u64, b: u64, len: u64) -> bool {
+    let k: u64 = 0u64
+    while k < len {
+        if chars[a + k] != chars[b + k] {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv fn find_repeat_span(chars: [u32; 100], n: u64, from: u64, greedy: bool) -> RepeatSpan {
+    let start: u64 = from
+    while start + 1u64 < n {
+        if chars[start] == 10u32 {
+            start += 1u64
+            continue
+        }
+        let seg_end: u64 = start
+        while seg_end < n && chars[seg_end] != 10u32 {
+            seg_end += 1u64
+        }
+        let max_p: u64 = (seg_end - start) >> 1u64
+        if greedy {
+            let p: u64 = max_p
+            while p >= 1u64 {
+                if chars_eq_span(chars, start, start + p, p) {
+                    let end: u64 = start + p + p
+                    while end + p <= seg_end && chars_eq_span(chars, start, end, p) {
+                        end += p
+                    }
+                    return RepeatSpan { found: true, start: start, end: end, period: p }
+                }
+                p -= 1u64
+            }
+        } else {
+            let p: u64 = 1u64
+            while p <= max_p {
+                if chars_eq_span(chars, start, start + p, p) {
+                    let end: u64 = start + p + p
+                    while end + p <= seg_end && chars_eq_span(chars, start, end, p) {
+                        end += p
+                    }
+                    return RepeatSpan { found: true, start: start, end: end, period: p }
+                }
+                p += 1u64
+            }
+        }
+        start += 1u64
+    }
+    RepeatSpan { found: false, start: 0u64, end: 0u64, period: 0u64 }
+}
+
+priv fn shortest_period_span(chars: [u32; 100], start: u64, total_len: u64) -> u64 {
+    let half: u64 = total_len >> 1u64
+    let p: u64 = 1u64
+    while p <= half {
+        if total_len % p == 0u64 {
+            let ok: bool = true
+            let t: u64 = p
+            while t < total_len {
+                if chars[start + t] != chars[start + t - p] {
+                    ok = false
+                    break
+                }
+                t += 1u64
+            }
+            if ok {
+                return p
+            }
+        }
+        p += 1u64
+    }
+    total_len
+}
+
+priv fn match_repeat(
+    pw: PwBuf,
+    user_inputs: [UserInputEntry],
+    ref_year: i32,
+    mut pool: MatchPool,
+) {
+    let last_index: u64 = 0u64
+    while last_index < pw.len {
+        let g: RepeatSpan = find_repeat_span(pw.chars, pw.len, last_index, true)
+        if !g.found {
+            break
+        }
+        let l: RepeatSpan = find_repeat_span(pw.chars, pw.len, last_index, false)
+        let m_start: u64 = 0u64
+        let m_end: u64 = 0u64
+        let base_len: u64 = 0u64
+        if (g.end - g.start) > (l.end - l.start) {
+            m_start = g.start
+            m_end = g.end
+            base_len = shortest_period_span(pw.chars, m_start, m_end - m_start)
+        } else {
+            m_start = l.start
+            m_end = l.end
+            base_len = l.period
+        }
+
+        let base_pw: PwBuf = build_sub_pw_buf(pw, m_start, base_len)
+        let base_score: DpResult = score_pw_buf(base_pw, user_inputs, ref_year, false)
+        let repeat_count: u64 = (m_end - m_start) / base_len
+
+        pool.matches.push(InternalMatch {
+            i: m_start.to_u16(),
+            j: (m_end - 1u64).to_u16(),
+            kind: KIND_REPEAT,
+            sub_kind: 0u8,
+            flags: 0u8,
+            sub_len: 0u8,
+            sub_start: base_len.to_u32(),
+            aux0: repeat_count,
+            aux1: base_score.guesses,
+            aux_f64: base_score.guesses_log10,
+            cached_guesses: 0u64,
+            cached_log10: 0.0,
+            has_cached: false,
+        })
+        last_index = m_end
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. SequenceMatch
+// ---------------------------------------------------------------------------
+
+priv fn push_sequence_match(
+    pw: PwBuf,
+    i: u64,
+    j: u64,
+    delta: i32,
+    mut pool: MatchPool,
+) {
+    let delta_abs: i32 = if delta < 0i32 { -delta } else { delta }
+    if (j - i > 1u64 || delta_abs == 1i32) && delta_abs > 0i32 && delta_abs <= MAX_DELTA {
+        let first: u32 = pw.chars[i]
+        let seq_kind: u8 = if is_scalar_lower(first) {
+            SEQ_LOWER
+        } else if is_scalar_upper(first) {
+            SEQ_UPPER
+        } else if is_ascii_digit_u32(first) {
+            SEQ_DIGITS
+        } else {
+            SEQ_UNICODE
+        }
+        pool.matches.push(InternalMatch {
+            i: i.to_u16(),
+            j: j.to_u16(),
+            kind: KIND_SEQUENCE,
+            sub_kind: seq_kind,
+            flags: if delta > 0i32 { 1u8 } else { 0u8 },
+            sub_len: 0u8,
+            sub_start: 0u32,
+            aux0: 0u64,
+            aux1: 0u64,
+            aux_f64: 0.0,
+            cached_guesses: 0u64,
+            cached_log10: 0.0,
+            has_cached: false,
+        })
+    }
+}
+
+priv fn match_sequence(pw: PwBuf, mut pool: MatchPool) {
+    if pw.len <= 1u64 {
+        return
+    }
+    let i: u64 = 0u64
+    let last_delta: i32 = 0i32
+    let k: u64 = 1u64
+    while k < pw.len {
+        let delta: i32 = pw.chars[k].to_i32() - pw.chars[k - 1u64].to_i32()
+        if last_delta == 0i32 {
+            last_delta = delta
+        }
+        if last_delta == delta {
+            k += 1u64
+            continue
+        }
+        let j: u64 = k - 1u64
+        push_sequence_match(pw, i, j, last_delta, mut pool)
+        i = j
+        last_delta = delta
+        k += 1u64
+    }
+    push_sequence_match(pw, i, pw.len - 1u64, last_delta, mut pool)
+}
+
+// ---------------------------------------------------------------------------
+// 7. RegexMatch (recent_year: 19[0-9]{2}|20[0-9]{2}, non-overlapping)
+// ---------------------------------------------------------------------------
+
+priv fn match_regex(pw: PwBuf, mut pool: MatchPool) {
+    if pw.len < 4u64 {
+        return
+    }
+    let pos: u64 = 0u64
+    while pos + 4u64 <= pw.len {
+        let c0: u32 = pw.chars[pos]
+        let c1: u32 = pw.chars[pos + 1u64]
+        let c2: u32 = pw.chars[pos + 2u64]
+        let c3: u32 = pw.chars[pos + 3u64]
+        if ((c0 == 49u32 && c1 == 57u32) || (c0 == 50u32 && c1 == 48u32))
+            && is_ascii_digit_u32(c2)
+            && is_ascii_digit_u32(c3)
+        {
+            let year: u32 = (c0 - 48u32) * 1000u32
+                + (c1 - 48u32) * 100u32
+                + (c2 - 48u32) * 10u32
+                + (c3 - 48u32)
+            pool.matches.push(InternalMatch {
+                i: pos.to_u16(),
+                j: (pos + 3u64).to_u16(),
+                kind: KIND_REGEX,
+                sub_kind: REGEX_RECENT_YEAR,
+                flags: 0u8,
+                sub_len: 0u8,
+                sub_start: year,
+                aux0: 0u64,
+                aux1: 0u64,
+                aux_f64: 0.0,
+                cached_guesses: 0u64,
+                cached_log10: 0.0,
+                has_cached: false,
+            })
+            pos += 4u64
+        } else {
+            pos += 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. DateMatch (with and without separators, plus substring filtering)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Ymd {
+    pub valid: bool
+    pub year: i32
+    pub month: i8
+    pub day: i8
+}
+
+@derive(Copy)
+priv struct RawDateMatch {
+    pub i: u16
+    pub j: u16
+    pub year: i32
+    pub month: i8
+    pub day: i8
+    pub sep: u32
+}
+
+priv fn parse_digits_u32(chars: [u32; 100], start: u64, end: u64) -> u32 {
+    let acc: u32 = 0u32
+    let k: u64 = start
+    while k < end {
+        acc = acc * 10u32 + (chars[k] - 48u32)
+        k += 1u64
+    }
+    acc
+}
+
+priv fn map_ints_to_md(first: u32, second: u32) -> (bool, i8, i8) {
+    if first >= 1u32 && first <= 31u32 && second >= 1u32 && second <= 12u32 {
+        return (true, second.to_i8(), first.to_i8())
+    }
+    if second >= 1u32 && second <= 31u32 && first >= 1u32 && first <= 12u32 {
+        return (true, first.to_i8(), second.to_i8())
+    }
+    (false, 0i8, 0i8)
+}
+
+priv fn two_to_four_digit_year(year: u32) -> u32 {
+    if year > 99u32 {
+        year
+    } else if year > 50u32 {
+        year + 1900u32
+    } else {
+        year + 2000u32
+    }
+}
+
+priv fn map_ints_to_ymd(first: u32, second: u32, third: u32) -> Ymd {
+    let none: Ymd = Ymd { valid: false, year: 0i32, month: 0i8, day: 0i8 }
+    if second > 31u32 || second == 0u32 {
+        return none
+    }
+    let vals: [u32; 3] = [first, second, third]
+    let over_12: u32 = 0u32
+    let over_31: u32 = 0u32
+    let zero: u32 = 0u32
+    let idx: u64 = 0u64
+    while idx < 3u64 {
+        let v: u32 = vals[idx]
+        if (v > 99u32 && v < DATE_MIN_YEAR) || v > DATE_MAX_YEAR {
+            return none
+        }
+        if v > 31u32 { over_31 += 1u32 }
+        if v > 12u32 { over_12 += 1u32 }
+        if v == 0u32 { zero += 1u32 }
+        idx += 1u64
+    }
+    if over_31 >= 2u32 || over_12 == 3u32 || zero >= 2u32 {
+        return none
+    }
+
+    // 4-digit year splits: (third, first, second), then (first, second, third)
+    if third >= DATE_MIN_YEAR && third <= DATE_MAX_YEAR {
+        let (ok, m, d): (bool, i8, i8) = map_ints_to_md(first, second)
+        if !ok { return none }
+        return Ymd { valid: true, year: third.to_i32(), month: m, day: d }
+    }
+    if first >= DATE_MIN_YEAR && first <= DATE_MAX_YEAR {
+        let (ok, m, d): (bool, i8, i8) = map_ints_to_md(second, third)
+        if !ok { return none }
+        return Ymd { valid: true, year: first.to_i32(), month: m, day: d }
+    }
+
+    // 2-digit year splits: (third, first, second), then (first, second, third)
+    let (ok1, m1, d1): (bool, i8, i8) = map_ints_to_md(first, second)
+    if ok1 {
+        return Ymd { valid: true, year: two_to_four_digit_year(third).to_i32(), month: m1, day: d1 }
+    }
+    let (ok2, m2, d2): (bool, i8, i8) = map_ints_to_md(second, third)
+    if ok2 {
+        return Ymd { valid: true, year: two_to_four_digit_year(first).to_i32(), month: m2, day: d2 }
+    }
+    none
+}
+
+priv fn consider_date_split(
+    chars: [u32; 100],
+    i: u64,
+    k: u64,
+    l: u64,
+    tlen: u64,
+    ref_year: i32,
+    mut best: Ymd,
+    mut best_metric: i32,
+) {
+    let n1: u32 = parse_digits_u32(chars, i, i + k)
+    let n2: u32 = parse_digits_u32(chars, i + k, i + l)
+    let n3: u32 = parse_digits_u32(chars, i + l, i + tlen)
+    let cand: Ymd = map_ints_to_ymd(n1, n2, n3)
+    if cand.valid {
+        let diff: i32 = cand.year - ref_year
+        let metric: i32 = if diff < 0i32 { -diff } else { diff }
+        // Rust `Iterator::min_by_key` keeps the FIRST minimum (`metric < best_metric`).
+        if !best.valid || metric < best_metric {
+            best = cand
+            best_metric = metric
+        }
+    }
+}
+
+priv fn match_date(pw: PwBuf, ref_year: i32, mut pool: MatchPool) {
+    if pw.len < 4u64 {
+        return
+    }
+    let raw: Vec<RawDateMatch> = Vec.with_capacity<RawDateMatch>(8u64)
+
+    // Part 1: Dates without separators (4..=8 ASCII digits)
+    let i: u64 = 0u64
+    while i + 3u64 < pw.len {
+        if !is_ascii_digit_u32(pw.chars[i]) {
+            i += 1u64
+            continue
+        }
+        // Check how far consecutive digits run (up to 8)
+        let d_end: u64 = i
+        let d_lim: u64 = if i + 8u64 < pw.len { i + 8u64 } else { pw.len }
+        while d_end < d_lim && is_ascii_digit_u32(pw.chars[d_end]) {
+            d_end += 1u64
+        }
+        let max_len: u64 = d_end - i
+        if max_len >= 4u64 {
+            let tlen: u64 = 4u64
+            while tlen <= max_len {
+                let best: Ymd = Ymd { valid: false, year: 0i32, month: 0i8, day: 0i8 }
+                let best_metric: i32 = 0i32
+                if tlen == 4u64 {
+                    consider_date_split(pw.chars, i, 1u64, 2u64, 4u64, ref_year, mut best, mut best_metric)
+                    consider_date_split(pw.chars, i, 2u64, 3u64, 4u64, ref_year, mut best, mut best_metric)
+                } else if tlen == 5u64 {
+                    consider_date_split(pw.chars, i, 1u64, 3u64, 5u64, ref_year, mut best, mut best_metric)
+                    consider_date_split(pw.chars, i, 2u64, 3u64, 5u64, ref_year, mut best, mut best_metric)
+                } else if tlen == 6u64 {
+                    consider_date_split(pw.chars, i, 1u64, 2u64, 6u64, ref_year, mut best, mut best_metric)
+                    consider_date_split(pw.chars, i, 2u64, 4u64, 6u64, ref_year, mut best, mut best_metric)
+                    consider_date_split(pw.chars, i, 4u64, 5u64, 6u64, ref_year, mut best, mut best_metric)
+                } else if tlen == 7u64 {
+                    consider_date_split(pw.chars, i, 1u64, 3u64, 7u64, ref_year, mut best, mut best_metric)
+                    consider_date_split(pw.chars, i, 2u64, 3u64, 7u64, ref_year, mut best, mut best_metric)
+                    consider_date_split(pw.chars, i, 4u64, 5u64, 7u64, ref_year, mut best, mut best_metric)
+                    consider_date_split(pw.chars, i, 4u64, 6u64, 7u64, ref_year, mut best, mut best_metric)
+                } else {
+                    consider_date_split(pw.chars, i, 2u64, 4u64, 8u64, ref_year, mut best, mut best_metric)
+                    consider_date_split(pw.chars, i, 4u64, 6u64, 8u64, ref_year, mut best, mut best_metric)
+                }
+                if best.valid {
+                    raw.push(RawDateMatch {
+                        i: i.to_u16(),
+                        j: (i + tlen - 1u64).to_u16(),
+                        year: best.year,
+                        month: best.month,
+                        day: best.day,
+                        sep: 0u32,
+                    })
+                }
+                tlen += 1u64
+            }
+        }
+        i += 1u64
+    }
+
+    // Part 2: Dates with separators (length 6..=10: ^([0-9]{1,4})([\s/\\_.-])([0-9]{1,2})\2([0-9]{1,4})$)
+    if pw.len >= 6u64 {
+        let si: u64 = 0u64
+        while si + 5u64 < pw.len {
+            if !is_ascii_digit_u32(pw.chars[si]) {
+                si += 1u64
+                continue
+            }
+            // Scan first digit run (1..=4)
+            let p1: u64 = si
+            let lim1: u64 = if si + 4u64 < pw.len { si + 4u64 } else { pw.len }
+            while p1 < lim1 && is_ascii_digit_u32(pw.chars[p1]) {
+                p1 += 1u64
+            }
+            if p1 >= pw.len || !is_date_sep_scalar(pw.chars[p1]) {
+                si += 1u64
+                continue
+            }
+            let sep: u32 = pw.chars[p1]
+            let p2_start: u64 = p1 + 1u64
+            let p2: u64 = p2_start
+            let lim2: u64 = if p2_start + 2u64 < pw.len { p2_start + 2u64 } else { pw.len }
+            while p2 < lim2 && is_ascii_digit_u32(pw.chars[p2]) {
+                p2 += 1u64
+            }
+            if p2 == p2_start || p2 >= pw.len || pw.chars[p2] != sep {
+                si += 1u64
+                continue
+            }
+            let p3_start: u64 = p2 + 1u64
+            let d1: u32 = parse_digits_u32(pw.chars, si, p1)
+            let d2: u32 = parse_digits_u32(pw.chars, p2_start, p2)
+            let max_end: u64 = si + 10u64
+            let lim3: u64 = if p3_start + 4u64 < pw.len { p3_start + 4u64 } else { pw.len }
+            if lim3 > max_end {
+                lim3 = max_end
+            }
+            let p3: u64 = p3_start
+            while p3 < lim3 && is_ascii_digit_u32(pw.chars[p3]) {
+                p3 += 1u64
+                if p3 - si >= 6u64 {
+                    let d3: u32 = parse_digits_u32(pw.chars, p3_start, p3)
+                    let ymd: Ymd = map_ints_to_ymd(d1, d2, d3)
+                    if ymd.valid {
+                        raw.push(RawDateMatch {
+                            i: si.to_u16(),
+                            j: (p3 - 1u64).to_u16(),
+                            year: ymd.year,
+                            month: ymd.month,
+                            day: ymd.day,
+                            sep: sep,
+                        })
+                    }
+                }
+            }
+            si += 1u64
+        }
+    }
+
+    // Part 3: Remove any date match that is contained inside another date match
+    let rn: u64 = raw.len()
+    let a: u64 = 0u64
+    while a < rn {
+        let xa: RawDateMatch = raw[a]
+        let contained: bool = false
+        let b: u64 = 0u64
+        while b < rn {
+            if a != b {
+                let yb: RawDateMatch = raw[b]
+                if yb.i <= xa.i && yb.j >= xa.j {
+                    contained = true
+                    break
+                }
+            }
+            b += 1u64
+        }
+        if !contained {
+            let md_pack: u64 = (xa.month.to_u8().to_u64() << 8u64) | xa.day.to_u8().to_u64()
+            pool.matches.push(InternalMatch {
+                i: xa.i,
+                j: xa.j,
+                kind: KIND_DATE,
+                sub_kind: 0u8,
+                flags: 0u8,
+                sub_len: 0u8,
+                sub_start: xa.year.to_u32(),
+                aux0: xa.sep.to_u64(),
+                aux1: md_pack,
+                aux_f64: 0.0,
+                cached_guesses: 0u64,
+                cached_log10: 0.0,
+                has_cached: false,
+            })
+        }
+        a += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// omnimatch_internal: runs all 8 matchers in official order
+// ---------------------------------------------------------------------------
+
+priv fn omnimatch_internal(
+    pw: PwBuf,
+    user_inputs: [UserInputEntry],
+    ref_year: i32,
+) -> MatchPool {
+    let pool: MatchPool = MatchPool {
+        matches: Vec.with_capacity<InternalMatch>(32u64),
+        l33t_subs: Vec.new<L33tSub>(),
+    }
+    if pw.len == 0u64 {
+        return pool
+    }
+    match_dictionary(pw, user_inputs, mut pool)
+    match_reverse_dictionary(pw, user_inputs, mut pool)
+    match_l33t(pw, user_inputs, mut pool)
+    match_spatial(pw, mut pool)
+    match_repeat(pw, user_inputs, ref_year, mut pool)
+    match_sequence(pw, mut pool)
+    match_regex(pw, mut pool)
+    match_date(pw, ref_year, mut pool)
+    pool
+}
+
+/// Runs all 8 official matchers on `password` and returns materialized public [[Match]]es
+/// sorted by `(i, j)` (parity with `matching::omnimatch`).
+pub fn omnimatch_with_reference_year(
+    password: str,
+    user_inputs: [str],
+    ref_year: i32,
+) -> Vec<Match> {
+    if password.len() == 0u64 {
+        return Vec.new<Match>()
+    }
+    let pw: PwBuf = build_pw_buf(password)
+    let ui: Vec<UserInputEntry> = sanitize_user_inputs(user_inputs)
+    let pool: MatchPool = omnimatch_internal(pw, ui.view_of(), ref_year)
+    // Sort by (i, j)
+    let n: u64 = pool.matches.len()
+    let indices: Vec<u64> = Vec.with_capacity<u64>(n)
+    let k: u64 = 0u64
+    while k < n {
+        indices.push(k)
+        k += 1u64
+    }
+    // Insertion sort on indices by (i, j) (n is typically small; preserves stability)
+    let a: u64 = 1u64
+    while a < n {
+        let key_idx: u64 = indices[a]
+        let key_m: InternalMatch = pool.matches[key_idx]
+        let b: u64 = a
+        while b > 0u64 {
+            let prev_m: InternalMatch = pool.matches[indices[b - 1u64]]
+            if prev_m.i > key_m.i || (prev_m.i == key_m.i && prev_m.j > key_m.j) {
+                indices[b] = indices[b - 1u64]
+                b -= 1u64
+            } else {
+                break
+            }
+        }
+        indices[b] = key_idx
+        a += 1u64
+    }
+    let out: Vec<Match> = Vec.with_capacity<Match>(n)
+    let idx: u64 = 0u64
+    while idx < n {
+        out.push(materialize_match(
+            pw,
+            pool.matches[indices[idx]],
+            pool.l33t_subs.view_of(),
+            ui.view_of(),
+            ref_year,
+            false,
+        ))
+        idx += 1u64
+    }
+    out
+}
+
+/// Runs all 8 official matchers using [[DEFAULT_REFERENCE_YEAR]].
+pub fn omnimatch(password: str, user_inputs: [str]) -> Vec<Match> {
+    omnimatch_with_reference_year(password, user_inputs, DEFAULT_REFERENCE_YEAR)
+}

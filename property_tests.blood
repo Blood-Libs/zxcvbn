@@ -1,0 +1,206 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for static tables,
+/// `std.Tape` property tests (score/guess invariants, combinatorics laws),
+/// and zero-trap fuzz tests for `zxcvbn`.
+namespace zxcvbn
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_static_dict_lookups() -> u64 {
+    let total: u64 = 0u64
+    let words: [str; 12] = [
+        "i",
+        "me",
+        "now",
+        "test",
+        "smith",
+        "dragon",
+        "correct",
+        "password",
+        "sunshine",
+        "motherboard",
+        "international",
+        "not_in_any_dict_xyz",
+    ]
+    let k: u64 = 0u64
+    while k < 12u64 {
+        if lookup_static(words[k]) is .Some(hit) {
+            total += hit.rank
+        }
+        k += 1u64
+    }
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_graph_and_math_kernels() -> u64 {
+    let acc: u64 = 0u64
+    let g: u8 = 0u8
+    while g < 4u8 {
+        if graph_adjacency(g, 49u32, 50u32) >= 0i32 { acc += 1u64 }
+        if graph_adjacency(g, 113u32, 119u32) >= 0i32 { acc += 1u64 }
+        g += 1u8
+    }
+    acc += n_ck(33u64, 7u64)
+    acc += factorial(10u64)
+    acc += calculate_score(596u64).as_u64()
+    acc += calculate_score(372_010_000u64).as_u64()
+    acc
+}
+
+test "budget_zero_alloc_static_dict_lookups" {
+    assert proof_zero_alloc_static_dict_lookups() > 1000u64
+}
+
+test "budget_zero_alloc_graph_and_math_kernels" {
+    assert proof_zero_alloc_graph_and_math_kernels() > 4_000_000u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property Tests
+// ---------------------------------------------------------------------------
+
+priv const FUZZ_ALPHABET: str =
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*()-_=+[]{}|;:',.<>/? "
+
+priv fn tape_password(mut t: std.Tape, max_len: u64) -> str {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: str = ""
+    let ab: [u8] = FUZZ_ALPHABET
+    let alen: u64 = ab.len()
+    let i: u64 = 0u64
+    while i < n {
+        let idx: u64 = t.pick(alen)
+        out.push_byte(ab[idx] & 127u8)
+        i += 1u64
+    }
+    out
+}
+
+test "property_score_bounds_and_consistency" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let pw: str = tape_password(mut t, 28u64)
+    let e: Entropy = zxcvbn(pw, [])
+    let sum: ScoreSummary = estimate_score(pw, [])
+
+    // Score is always in 0..=4 and matches calculate_score(guesses)
+    assert e.score().as_u8() <= 4u8
+    assert e.score() == calculate_score(e.guesses())
+    assert e.guesses() == sum.guesses
+    assert e.score() == sum.score
+
+    if pw.len() == 0u64 {
+        assert e.guesses() == 0u64
+        assert e.score() == .Zero
+        assert e.feedback().is_some()
+    } else {
+        assert e.guesses() >= 1u64
+        assert e.guesses_log10().is_finite()
+        assert e.sequence().len() >= 1u64
+        if e.score().as_u8() >= 3u8 {
+            assert e.feedback().is_none()
+        } else {
+            assert e.feedback().is_some()
+        }
+    }
+}
+
+test "property_sequence_covers_password_contiguously" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let pw: str = tape_password(mut t, 24u64)
+    if pw.len() == 0u64 {
+        return
+    }
+    let e: Entropy = zxcvbn(pw, [])
+    let seq: [Match] = e.sequence()
+    assert seq.len() >= 1u64
+    assert seq[0u64].i == 0u64
+    let expected_i: u64 = 0u64
+    let rebuilt: str = ""
+    let k: u64 = 0u64
+    while k < seq.len() {
+        assert seq[k].i == expected_i
+        assert seq[k].j >= seq[k].i
+        expected_i = seq[k].j + 1u64
+        rebuilt.push(seq[k].token)
+        k += 1u64
+    }
+    assert expected_i == std.text.char_count(pw)
+    assert rebuilt == pw
+}
+
+test "property_n_ck_symmetry_and_pascals_triangle" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(60u64)
+    let k: u64 = t.pick(n + 1u64)
+    assert n_ck(n, k) == n_ck(n, n - k)
+    if n > 0u64 && k > 0u64 && k < n {
+        assert n_ck(n, k) == n_ck(n - 1u64, k - 1u64) + n_ck(n - 1u64, k)
+    }
+}
+
+test "property_n_ck_high_n_zero_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = 63u64 + t.pick(38u64)
+    let k: u64 = t.pick(n + 1u64)
+    let _ = n_ck(n, k)
+    assert log10_n_ck(n, k).is_finite()
+}
+
+test "property_user_input_never_increases_guesses_when_exact_match" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let pw: str = tape_password(mut t, 16u64)
+    if pw.len() < 3u64 {
+        return
+    }
+    let e_plain: Entropy = zxcvbn(pw, [])
+    let pw_copy: str = pw.clone()
+    let e_user: Entropy = zxcvbn(pw, [move pw_copy])
+    assert e_user.guesses() <= e_plain.guesses()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Tests (arbitrary ASCII, UTF-8, and raw bytes)
+// ---------------------------------------------------------------------------
+
+test "fuzz_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(40u64)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        buf.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let res: Result<ScoreSummary, std.Malformed> = try estimate_score_bytes(buf.view_of(), [])
+    let valid_outcome: bool = match res {
+        .Ok(sum) => sum.score.as_u8() <= 4u8,
+        .Err(_) => true,
+    }
+    assert valid_outcome
+}
+
+test "fuzz_unicode_and_user_inputs_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let pw: str = tape_password(mut t, 20u64)
+    // Inject occasional multibyte UTF-8 characters (Latin, CJK, Emoji, newline)
+    let extra_pick: u64 = t.pick(5u64)
+    if extra_pick == 1u64 {
+        pw.push("äÖß")
+    } else if extra_pick == 2u64 {
+        pw.push("\u{1F431}\u{1F436}")
+    } else if extra_pick == 3u64 {
+        pw.push("\n1999-01-01")
+    } else if extra_pick == 4u64 {
+        pw.push("丂𐰊")
+    }
+    let u1: str = tape_password(mut t, 10u64)
+    let u2: str = tape_password(mut t, 10u64)
+    let e: Entropy = zxcvbn(pw, [u1, u2])
+    assert e.score().as_u8() <= 4u8
+    if pw.len() > 0u64 {
+        assert e.guesses_log10().is_finite()
+    }
+}

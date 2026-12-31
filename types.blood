@@ -1,0 +1,390 @@
+/// Core public and internal data types for `zxcvbn`.
+///
+/// Mirrors the public surface of `zxcvbn 3.1.2` (`Score`, `DictionaryType`,
+/// `Match`, `MatchPattern` + all 7 pattern structs, `CrackTimes`,
+/// `CrackTimeSeconds`, `Warning`, `Suggestion`, `Feedback`, `Entropy`) plus
+/// lightweight `ScoreSummary` for fast score/guess queries without materializing
+/// full match tokens or feedback strings.
+namespace zxcvbn
+
+/// Overall password strength score from `0` (weakest) to `4` (strongest).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Score {
+    /// Can be cracked with `10^3` guesses or less (`< 1_005`).
+    Zero
+    /// Can be cracked with `10^6` guesses or less (`< 1_000_005`).
+    One
+    /// Can be cracked with `10^8` guesses or less (`< 100_000_005`).
+    Two
+    /// Can be cracked with `10^10` guesses or less (`< 10_000_000_005`).
+    Three
+    /// Requires more than `10^10` guesses to crack (`>= 10_000_000_005`).
+    Four
+}
+
+/// Converts a [[Score]] to its integer value `0..=4`.
+@inline(always)
+pub fn Score.as_u8(s: Score) -> u8 {
+    match s {
+        .Zero => 0u8,
+        .One => 1u8,
+        .Two => 2u8,
+        .Three => 3u8,
+        .Four => 4u8,
+    }
+}
+
+/// Converts a [[Score]] to `u64` (`0..=4`).
+@inline(always)
+pub fn Score.as_u64(s: Score) -> u64 {
+    s.as_u8().to_u64()
+}
+
+/// Converts `0..=4` to [[Score]], or returns `.None` for out-of-range values.
+@inline
+pub fn Score.from_u8(v: u8) -> Option<Score> {
+    if v == 0u8 {
+        .Some(.Zero)
+    } else if v == 1u8 {
+        .Some(.One)
+    } else if v == 2u8 {
+        .Some(.Two)
+    } else if v == 3u8 {
+        .Some(.Three)
+    } else if v == 4u8 {
+        .Some(.Four)
+    } else {
+        .None
+    }
+}
+
+/// Formats [[Score]] as `"0"`..`"4"`, matching Rust `Display for Score`.
+@inline
+pub fn Score.to_display_str(s: Score) -> str {
+    match s {
+        .Zero => "0",
+        .One => "1",
+        .Two => "2",
+        .Three => "3",
+        .Four => "4",
+    }
+}
+
+/// Frequency dictionary in which a word was found.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DictionaryType {
+    /// Common leaked passwords (`30,000` entries).
+    Passwords
+    /// Common English Wikipedia words (`30,000` entries).
+    English
+    /// Common US Census female first names (`3,712` entries).
+    FemaleNames
+    /// Common US Census male first names (`983` entries).
+    MaleNames
+    /// Common US Census surnames (`10,000` entries).
+    Surnames
+    /// Common English words from US TV and film (`19,160` entries).
+    UsTvAndFilm
+    /// Caller-supplied user inputs (username, email, name, etc.).
+    UserInputs
+}
+
+/// Canonical dictionary name string matching `zxcvbn 3.1.2`.
+@inline
+pub fn DictionaryType.name(d: DictionaryType) -> str {
+    match d {
+        .Passwords => "passwords",
+        .English => "english_wikipedia",
+        .FemaleNames => "female_names",
+        .MaleNames => "male_names",
+        .Surnames => "surnames",
+        .UsTvAndFilm => "us_tv_and_film",
+        .UserInputs => "user_inputs",
+    }
+}
+
+/// One l33t substitution pair (`subbed -> unsubbed`, e.g. `'@' -> 'a'`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct L33tSub {
+    /// Substituted character occurring in the password (Unicode scalar).
+    pub subbed: u32
+    /// Plain dictionary character it stands for (Unicode scalar).
+    pub unsubbed: u32
+}
+
+/// Details of a dictionary-based match (plain, reversed, or l33t-substituted).
+@derive(Eq, Show)
+pub struct DictionaryPattern {
+    /// Lowercased dictionary word that matched.
+    pub matched_word: str
+    /// 1-based frequency rank in the dictionary.
+    pub rank: u64
+    /// Dictionary containing `matched_word`.
+    pub dictionary_name: DictionaryType
+    /// Whether the token was matched in reverse.
+    pub reversed: bool
+    /// Whether l33t substitutions were applied.
+    pub l33t: bool
+    /// Active l33t substitutions present in `token` (empty when `!l33t`).
+    pub sub: Vec<L33tSub>
+    /// Human-readable substitution list (e.g. `"@ -> a, 0 -> o"`), when `l33t`.
+    pub sub_display: Option<str>
+    /// Multiplier for capitalization pattern of `token`.
+    pub uppercase_variations: u64
+    /// Multiplier for l33t substitution combinations.
+    pub l33t_variations: u64
+    /// Base guesses (`rank`) before variation multipliers.
+    pub base_guesses: u64
+}
+
+/// Details of a keyboard spatial walk match.
+@derive(Eq, Show)
+pub struct SpatialPattern {
+    /// Keyboard layout name (`"qwerty"`, `"dvorak"`, `"keypad"`, or `"mac_keypad"`).
+    pub graph: str
+    /// Number of direction changes (starts at `1`).
+    pub turns: u64
+    /// Number of shifted keys in the walk.
+    pub shifted_count: u64
+}
+
+/// Details of a repeated-substring match (`"aaa"`, `"abcabc"`).
+@derive(Eq, Show)
+pub struct RepeatPattern {
+    /// Shortest repeating base substring.
+    pub base_token: str
+    /// Optimal match sequence for `base_token`.
+    pub base_matches: Vec<Match>
+    /// Estimated guesses for `base_token`.
+    pub base_guesses: u64
+    /// Number of consecutive repetitions (`>= 2`).
+    pub repeat_count: u64
+}
+
+/// Details of a character-code sequence match (`"abcd"`, `"9753"`).
+@derive(Eq, Show)
+pub struct SequencePattern {
+    /// Sequence class (`"lower"`, `"upper"`, `"digits"`, or `"unicode"`).
+    pub sequence_name: str
+    /// Alphabet cardinality (`26` or `10`).
+    pub sequence_space: u8
+    /// `true` for ascending code points, `false` for descending.
+    pub ascending: bool
+}
+
+/// Details of a regex match (`"recent_year"` or character class).
+@derive(Eq, Show)
+pub struct RegexPattern {
+    /// Regex pattern identifier (e.g. `"recent_year"`).
+    pub regex_name: str
+    /// Matched capture group strings (`regex_match[0]` is the full match).
+    pub regex_match: Vec<str>
+}
+
+/// Details of a calendar date match (with or without separators).
+@derive(Eq, Show)
+pub struct DatePattern {
+    /// Separator character string (`""` if no separator).
+    pub separator: str
+    /// Normalized 4-digit year (`1000..=2050`).
+    pub year: i32
+    /// Month (`1..=12`).
+    pub month: i8
+    /// Day (`1..=31`).
+    pub day: i8
+}
+
+/// Pattern classification for a [[Match]].
+@derive(Eq, Show)
+pub enum MatchPattern {
+    /// Dictionary word match (plain, reversed, or l33t).
+    Dictionary(DictionaryPattern)
+    /// Keyboard spatial walk match.
+    Spatial(SpatialPattern)
+    /// Repeated substring match.
+    Repeat(RepeatPattern)
+    /// Character sequence match.
+    Sequence(SequencePattern)
+    /// Regex match (e.g. recent year).
+    Regex(RegexPattern)
+    /// Calendar date match.
+    Date(DatePattern)
+    /// Unmatched characters estimated via brute force.
+    BruteForce
+}
+
+/// Canonical pattern variant name (`"dictionary"`, `"spatial"`, `"repeat"`,
+/// `"sequence"`, `"regex"`, `"date"`, or `"bruteforce"`).
+@inline
+pub fn MatchPattern.variant_name(p: MatchPattern) -> str {
+    match p {
+        .Dictionary(_) => "dictionary",
+        .Spatial(_) => "spatial",
+        .Repeat(_) => "repeat",
+        .Sequence(_) => "sequence",
+        .Regex(_) => "regex",
+        .Date(_) => "date",
+        .BruteForce => "bruteforce",
+    }
+}
+
+/// A single matched pattern spanning Unicode character indices `i..=j`.
+@derive(Eq, Show)
+pub struct Match {
+    /// Inclusive start Unicode character index.
+    pub i: u64
+    /// Inclusive end Unicode character index.
+    pub j: u64
+    /// Matched substring from the original password.
+    pub token: str
+    /// Pattern kind and metadata.
+    pub pattern: MatchPattern
+    /// Cached guess count assigned during scoring (if scored).
+    pub guesses: Option<u64>
+}
+
+/// Estimated crack time in seconds (either exact integer or floating point).
+@derive(Copy, Eq, Show)
+pub enum CrackTimeSeconds {
+    /// Integer seconds (used for unsaturated online throttling).
+    Integer(u64)
+    /// Floating-point seconds.
+    Float(f64)
+}
+
+/// Back-of-the-envelope crack time estimator across 4 attack scenarios.
+@derive(Copy, Eq, Show)
+pub struct CrackTimes {
+    /// Integer guess count (saturates at `std.u64.MAX`).
+    pub guesses_val: u64
+    /// Unsaturated `log10(guesses)` preserved past `std.u64.MAX`.
+    pub guesses_log10_val: f64
+}
+
+/// Warning explaining the primary weakness of a low-scoring password.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Warning {
+    StraightRowsOfKeysAreEasyToGuess
+    ShortKeyboardPatternsAreEasyToGuess
+    RepeatsLikeAaaAreEasyToGuess
+    RepeatsLikeAbcAbcAreOnlySlightlyHarderToGuess
+    ThisIsATop10Password
+    ThisIsATop100Password
+    ThisIsACommonPassword
+    ThisIsSimilarToACommonlyUsedPassword
+    SequencesLikeAbcAreEasyToGuess
+    RecentYearsAreEasyToGuess
+    AWordByItselfIsEasyToGuess
+    DatesAreOftenEasyToGuess
+    NamesAndSurnamesByThemselvesAreEasyToGuess
+    CommonNamesAndSurnamesAreEasyToGuess
+}
+
+/// Actionable suggestion to improve password strength.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Suggestion {
+    UseAFewWordsAvoidCommonPhrases
+    NoNeedForSymbolsDigitsOrUppercaseLetters
+    AddAnotherWordOrTwo
+    CapitalizationDoesntHelpVeryMuch
+    AllUppercaseIsAlmostAsEasyToGuessAsAllLowercase
+    ReversedWordsArentMuchHarderToGuess
+    PredictableSubstitutionsDontHelpVeryMuch
+    UseALongerKeyboardPatternWithMoreTurns
+    AvoidRepeatedWordsAndCharacters
+    AvoidSequences
+    AvoidRecentYears
+    AvoidYearsThatAreAssociatedWithYou
+    AvoidDatesAndYearsThatAreAssociatedWithYou
+}
+
+/// Verbal feedback returned when `score <= Score.Two` (or password is empty).
+@derive(Eq, Show)
+pub struct Feedback {
+    /// Optional primary warning.
+    pub warning_val: Option<Warning>
+    /// Actionable improvement suggestions.
+    pub suggestions_val: Vec<Suggestion>
+}
+
+/// Full password strength estimation result (pure and deterministic, no clock syscall).
+@derive(Eq, Show)
+pub struct Entropy {
+    /// Estimated guesses needed to crack the password (saturates at `std.u64.MAX`).
+    pub guesses_val: u64
+    /// Authoritative base-10 magnitude of guesses (unsaturated past `std.u64.MAX`).
+    pub guesses_log10_val: f64
+    /// Crack-time estimates across the 4 standard attack scenarios.
+    pub crack_times_val: CrackTimes
+    /// Overall strength score (`0..=4`).
+    pub score_val: Score
+    /// Verbal feedback (present when `score <= Score.Two`, `.None` for `Three`/`Four`).
+    pub feedback_val: Option<Feedback>
+    /// Optimal match sequence selected by the DP scorer.
+    pub sequence_val: Vec<Match>
+}
+
+/// Lightweight score & guess summary returned by [[estimate_score]] / [[estimate_score_bytes]]
+/// without allocating full match tokens, sub-match trees, or verbal feedback.
+@derive(Copy, Eq, Show)
+pub struct ScoreSummary {
+    /// Estimated guesses (saturates at `std.u64.MAX`).
+    pub guesses: u64
+    /// Authoritative unsaturated `log10(guesses)`.
+    pub guesses_log10: f64
+    /// Overall strength score (`0..=4`).
+    pub score: Score
+    /// Crack-time estimator derived from `(guesses, guesses_log10)`.
+    pub crack_times: CrackTimes
+}
+
+/// Accessor for `Entropy.guesses` (parity with Rust `Entropy::guesses()`).
+@inline(always)
+pub fn Entropy.guesses(e: Entropy) -> u64 {
+    e.guesses_val
+}
+
+/// Accessor for `Entropy.guesses_log10` (parity with Rust `Entropy::guesses_log10()`).
+@inline(always)
+pub fn Entropy.guesses_log10(e: Entropy) -> f64 {
+    e.guesses_log10_val
+}
+
+/// Accessor for `Entropy.crack_times` (parity with Rust `Entropy::crack_times()`).
+@inline(always)
+pub fn Entropy.crack_times(e: Entropy) -> CrackTimes {
+    e.crack_times_val
+}
+
+/// Accessor for `Entropy.score` (parity with Rust `Entropy::score()`).
+@inline(always)
+pub fn Entropy.score(e: Entropy) -> Score {
+    e.score_val
+}
+
+/// Accessor for `Entropy.feedback` (parity with Rust `Entropy::feedback()`).
+@inline(always)
+pub fn Entropy.feedback(e: Entropy) -> Option<view Feedback> {
+    match e.feedback_val {
+        .Some(f) => .Some(f),
+        .None => .None,
+    }
+}
+
+/// Accessor for `Entropy.sequence` (parity with Rust `Entropy::sequence()`).
+@inline(always)
+pub fn Entropy.sequence(e: Entropy) -> [Match] {
+    e.sequence_val.view_of()
+}
+
+/// Accessor for `Feedback.warning`.
+@inline(always)
+pub fn Feedback.warning(f: Feedback) -> Option<Warning> {
+    f.warning_val
+}
+
+/// Accessor for `Feedback.suggestions`.
+@inline(always)
+pub fn Feedback.suggestions(f: Feedback) -> [Suggestion] {
+    f.suggestions_val.view_of()
+}

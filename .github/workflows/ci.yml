@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  verify:
+    name: Blood v0.0.26 (check, VM + native tests, lint, purity, wasm32)
+    runs-on: ubuntu-24.04
+    env:
+      BLOOD_VERSION: "0.0.26"
+      BLOOD_DB: /tmp/blood-ci-db
+      BLOOD_PKG_CACHE: /tmp/blood-ci-pkg-cache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Clang, LLD/wasm-ld, and Node.js
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18
+          sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/lld-18 /usr/local/bin/lld
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld
+          sudo ln -sf /usr/bin/wasm-ld-18 /usr/local/bin/wasm-ld
+
+      - name: Install Blood v0.0.26
+        run: |
+          mkdir -p /tmp/blood-toolchain
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
+            | tar -xz -C /tmp/blood-toolchain
+          echo "/tmp/blood-toolchain" >> "$GITHUB_PATH"
+          echo "BLOOD_TOOLCHAIN=local" >> "$GITHUB_ENV"
+          echo "BLOOD_STD_STORE=/tmp/blood-toolchain/std-store" >> "$GITHUB_ENV"
+          /tmp/blood-toolchain/blood --version
+
+      - name: Gate 1 — blood check
+        run: blood check
+
+      - name: Gate 2a — blood test (--engine vm)
+        run: blood test --engine vm
+
+      - name: Gate 2b — blood test (--engine native)
+        run: blood test --engine native
+
+      - name: Gate 3 — blood lint
+        run: blood lint
+
+      - name: Gate 4 — Purity audit (caps [] and 0 unsafe)
+        run: |
+          grep -q 'caps:\s*\[\]' package.blood || { echo "FAIL: caps must be []"; exit 1; }
+          if grep -rnE '\bstd\.Unsafe\b|\bextern service\b' --include='*.blood' .; then
+            echo "FAIL: unsafe or extern service found"
+            exit 1
+          fi
+          echo "OK: caps: [] and 0 unsafe"

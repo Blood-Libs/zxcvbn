@@ -1,0 +1,250 @@
+/// Verbal warnings and suggestions with exact parity against `zxcvbn 3.1.2` (`src/feedback.rs`).
+namespace zxcvbn
+
+/// Human-readable English message for a [[Warning]], matching `zxcvbn 3.1.2`.
+pub fn Warning.to_display_str(w: Warning) -> str {
+    match w {
+        .StraightRowsOfKeysAreEasyToGuess => "Straight rows of keys are easy to guess.",
+        .ShortKeyboardPatternsAreEasyToGuess => "Short keyboard patterns are easy to guess.",
+        .RepeatsLikeAaaAreEasyToGuess => "Repeats like \"aaa\" are easy to guess.",
+        .RepeatsLikeAbcAbcAreOnlySlightlyHarderToGuess =>
+            "Repeats like \"abcabcabc\" are only slightly harder to guess than \"abc\".",
+        .ThisIsATop10Password => "This is a top-10 common password.",
+        .ThisIsATop100Password => "This is a top-100 common password.",
+        .ThisIsACommonPassword => "This is a very common password.",
+        .ThisIsSimilarToACommonlyUsedPassword => "This is similar to a commonly used password.",
+        .SequencesLikeAbcAreEasyToGuess => "Sequences like abc or 6543 are easy to guess.",
+        .RecentYearsAreEasyToGuess => "Recent years are easy to guess.",
+        .AWordByItselfIsEasyToGuess => "A word by itself is easy to guess.",
+        .DatesAreOftenEasyToGuess => "Dates are often easy to guess.",
+        .NamesAndSurnamesByThemselvesAreEasyToGuess =>
+            "Names and surnames by themselves are easy to guess.",
+        .CommonNamesAndSurnamesAreEasyToGuess =>
+            "Common names and surnames are easy to guess.",
+    }
+}
+
+/// Human-readable English message for a [[Suggestion]], matching `zxcvbn 3.1.2`.
+pub fn Suggestion.to_display_str(s: Suggestion) -> str {
+    match s {
+        .UseAFewWordsAvoidCommonPhrases => "Use a few words, avoid common phrases.",
+        .NoNeedForSymbolsDigitsOrUppercaseLetters =>
+            "No need for symbols, digits, or uppercase letters.",
+        .AddAnotherWordOrTwo => "Add another word or two. Uncommon words are better.",
+        .CapitalizationDoesntHelpVeryMuch => "Capitalization doesn't help very much.",
+        .AllUppercaseIsAlmostAsEasyToGuessAsAllLowercase =>
+            "All-uppercase is almost as easy to guess as all-lowercase.",
+        .ReversedWordsArentMuchHarderToGuess => "Reversed words aren't much harder to guess.",
+        .PredictableSubstitutionsDontHelpVeryMuch =>
+            "Predictable substitutions like '@' instead of 'a' don't help very much.",
+        .UseALongerKeyboardPatternWithMoreTurns =>
+            "Use a longer keyboard pattern with more turns.",
+        .AvoidRepeatedWordsAndCharacters => "Avoid repeated words and characters.",
+        .AvoidSequences => "Avoid sequences.",
+        .AvoidRecentYears => "Avoid recent years.",
+        .AvoidYearsThatAreAssociatedWithYou => "Avoid years that are associated with you.",
+        .AvoidDatesAndYearsThatAreAssociatedWithYou =>
+            "Avoid dates and years that are associated with you.",
+    }
+}
+
+/// Formats a [[Feedback]] struct as `"<warning> <s1> <s2>..."` matching `Display for Feedback`.
+pub fn Feedback.to_display_str(fb: Feedback) -> str {
+    let out: str = ""
+    if fb.warning_val is .Some(w) {
+        out.push(w.to_display_str())
+        out.push(" ")
+    }
+    let n: u64 = fb.suggestions_val.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            out.push(" ")
+        }
+        out.push(fb.suggestions_val[i].to_display_str())
+        i += 1u64
+    }
+    out
+}
+
+/// Generates verbal feedback for a scored match sequence (`.None` when `score >= Score.Three`).
+pub fn get_feedback(score: Score, sequence: [Match]) -> Option<Feedback> {
+    if sequence.len() == 0u64 {
+        let sugs: Vec<Suggestion> = Vec.with_capacity<Suggestion>(2u64)
+        sugs.push(.UseAFewWordsAvoidCommonPhrases)
+        sugs.push(.NoNeedForSymbolsDigitsOrUppercaseLetters)
+        return .Some(Feedback {
+            warning_val: .None,
+            suggestions_val: move sugs,
+        })
+    }
+    if score.as_u8() >= 3u8 {
+        return .None
+    }
+    // Rust `Iterator::max_by_key` picks the LAST match on a tie (`>=`).
+    let best_idx: u64 = 0u64
+    let best_len: u64 = std.text.char_count(sequence[0u64].token)
+    let k: u64 = 1u64
+    while k < sequence.len() {
+        let clen: u64 = std.text.char_count(sequence[k].token)
+        if clen >= best_len {
+            best_len = clen
+            best_idx = k
+        }
+        k += 1u64
+    }
+    let fb: Feedback = get_match_feedback(sequence[best_idx], sequence.len() == 1u64)
+    let out_sugs: Vec<Suggestion> = Vec.with_capacity<Suggestion>(fb.suggestions_val.len() + 1u64)
+    out_sugs.push(.AddAnotherWordOrTwo)
+    let i: u64 = 0u64
+    while i < fb.suggestions_val.len() {
+        out_sugs.push(fb.suggestions_val[i])
+        i += 1u64
+    }
+    .Some(Feedback {
+        warning_val: fb.warning_val,
+        suggestions_val: move out_sugs,
+    })
+}
+
+priv fn get_match_feedback(cur_match: Match, is_sole_match: bool) -> Feedback {
+    match cur_match.pattern {
+        .Dictionary(pat) => get_dictionary_match_feedback(cur_match.token, pat, is_sole_match),
+        .Spatial(pat) => {
+            let w: Warning = if pat.turns == 1u64 {
+                .StraightRowsOfKeysAreEasyToGuess
+            } else {
+                .ShortKeyboardPatternsAreEasyToGuess
+            }
+            let sugs: Vec<Suggestion> = Vec.with_capacity<Suggestion>(1u64)
+            sugs.push(.UseALongerKeyboardPatternWithMoreTurns)
+            Feedback { warning_val: .Some(w), suggestions_val: move sugs }
+        },
+        .Repeat(pat) => {
+            let w: Warning = if std.text.char_count(pat.base_token) == 1u64 {
+                .RepeatsLikeAaaAreEasyToGuess
+            } else {
+                .RepeatsLikeAbcAbcAreOnlySlightlyHarderToGuess
+            }
+            let sugs: Vec<Suggestion> = Vec.with_capacity<Suggestion>(1u64)
+            sugs.push(.AvoidRepeatedWordsAndCharacters)
+            Feedback { warning_val: .Some(w), suggestions_val: move sugs }
+        },
+        .Sequence(_) => {
+            let sugs: Vec<Suggestion> = Vec.with_capacity<Suggestion>(1u64)
+            sugs.push(.AvoidSequences)
+            Feedback {
+                warning_val: .Some(.SequencesLikeAbcAreEasyToGuess),
+                suggestions_val: move sugs,
+            }
+        },
+        .Regex(pat) => {
+            if pat.regex_name == "recent_year" {
+                let sugs: Vec<Suggestion> = Vec.with_capacity<Suggestion>(2u64)
+                sugs.push(.AvoidRecentYears)
+                sugs.push(.AvoidYearsThatAreAssociatedWithYou)
+                Feedback {
+                    warning_val: .Some(.RecentYearsAreEasyToGuess),
+                    suggestions_val: move sugs,
+                }
+            } else {
+                Feedback { warning_val: .None, suggestions_val: Vec.new<Suggestion>() }
+            }
+        },
+        .Date(_) => {
+            let sugs: Vec<Suggestion> = Vec.with_capacity<Suggestion>(1u64)
+            sugs.push(.AvoidDatesAndYearsThatAreAssociatedWithYou)
+            Feedback {
+                warning_val: .Some(.DatesAreOftenEasyToGuess),
+                suggestions_val: move sugs,
+            }
+        },
+        .BruteForce => Feedback {
+            warning_val: .None,
+            suggestions_val: Vec.new<Suggestion>(),
+        },
+    }
+}
+
+priv fn get_dictionary_match_feedback(
+    word: str,
+    pat: DictionaryPattern,
+    is_sole_match: bool,
+) -> Feedback {
+    let warning: Option<Warning> = match pat.dictionary_name {
+        .Passwords => {
+            if is_sole_match && !pat.l33t && !pat.reversed {
+                if pat.rank <= 10u64 {
+                    .Some(.ThisIsATop10Password)
+                } else if pat.rank <= 100u64 {
+                    .Some(.ThisIsATop100Password)
+                } else {
+                    .Some(.ThisIsACommonPassword)
+                }
+            } else {
+                .Some(.ThisIsSimilarToACommonlyUsedPassword)
+            }
+        },
+        .English => if is_sole_match { .Some(.AWordByItselfIsEasyToGuess) } else { .None },
+        .Surnames => {
+            if is_sole_match {
+                .Some(.NamesAndSurnamesByThemselvesAreEasyToGuess)
+            } else {
+                .Some(.CommonNamesAndSurnamesAreEasyToGuess)
+            }
+        },
+        .FemaleNames => {
+            if is_sole_match {
+                .Some(.NamesAndSurnamesByThemselvesAreEasyToGuess)
+            } else {
+                .Some(.CommonNamesAndSurnamesAreEasyToGuess)
+            }
+        },
+        .MaleNames => {
+            if is_sole_match {
+                .Some(.NamesAndSurnamesByThemselvesAreEasyToGuess)
+            } else {
+                .Some(.CommonNamesAndSurnamesAreEasyToGuess)
+            }
+        },
+        .UsTvAndFilm => .None,
+        .UserInputs => .None,
+    }
+
+    if word.len() == 0u64 {
+        return Feedback { warning_val: .None, suggestions_val: Vec.new<Suggestion>() }
+    }
+
+    let sugs: Vec<Suggestion> = Vec.with_capacity<Suggestion>(3u64)
+    let first_dec: std.text.Decoded = std.text.decode_char(word, 0u64)
+    if is_scalar_upper(first_dec.c) {
+        sugs.push(.CapitalizationDoesntHelpVeryMuch)
+    } else if all_scalars_upper(word) {
+        sugs.push(.AllUppercaseIsAlmostAsEasyToGuessAsAllLowercase)
+    }
+
+    if pat.reversed && std.text.char_count(word) >= 4u64 {
+        sugs.push(.ReversedWordsArentMuchHarderToGuess)
+    }
+    if pat.l33t {
+        sugs.push(.PredictableSubstitutionsDontHelpVeryMuch)
+    }
+
+    Feedback {
+        warning_val: warning,
+        suggestions_val: move sugs,
+    }
+}
+
+priv fn all_scalars_upper(s: str) -> bool {
+    let at: u64 = 0u64
+    let n: u64 = s.len()
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        if !is_scalar_upper(d.c) {
+            return false
+        }
+        at += d.len
+    }
+    true
+}
