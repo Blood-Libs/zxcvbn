@@ -27,3 +27,6 @@
 - `scoring.blood` (1188 LOC, 9 pub fn, 6 pub types)
 - `time_estimates.blood` (152 LOC, 2 pub fn, 0 pub types)
 - `types.blood` (390 LOC, 0 pub fn, 18 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
