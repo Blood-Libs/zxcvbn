@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-label="Blood-Libs">
+  <rect width="32" height="32" rx="7" fill="#161513"/>
+  <path d="M16 5.5 L24.5 17.5 A8.8 8.8 0 1 1 7.5 17.5 Z" fill="#9E1B24"/>
+  <path d="M16 5.5 L24.5 17.5 A8.8 8.8 0 0 1 16 26.3 Z" fill="#C9333E"/>
+  <path d="M16 11 L20 17.2 A4.2 4.2 0 0 1 16 21.8 Z" fill="#F7F6F3" fill-opacity="0.22"/>
+</svg>

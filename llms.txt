@@ -1,0 +1,29 @@
+# zxcvbn (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep Dropbox zxcvbn password strength estimator: 93,855-word zero-HashMap packed dictionaries, 4 keyboard graphs, all 8 matchers, flat DP, crack-times/feedback & 100% zxcvbn 3.1.2 parity
+
+- Version: v0.1.0
+- Package name: zxcvbn
+- Install: `blood pkg add github:Blood-Libs/zxcvbn@v0.1.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Cryptography & Auth
+- Repository: https://github.com/Blood-Libs/zxcvbn
+- Docs: https://blood-libs.github.io/zxcvbn/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 6.191 ms vs Rust 32.42 ms (5.24x Rust/Blood)
+- WASM32: Blood 9.436 ms (Rust N/A freestanding)
+- Native ELF: Blood 1182.9 KiB vs Rust 2924.1 KiB (-60%)
+- Peak RSS: Blood 2760 KiB vs Rust 10620 KiB (-74%)
+
+## Modules (8 source files, 5620 LOC, 33 pub fn)
+- `dict_data.blood` (302 LOC, 4 pub fn, 3 pub types)
+- `feedback.blood` (250 LOC, 1 pub fn, 0 pub types)
+- `graphs.blood` (128 LOC, 3 pub fn, 8 pub types)
+- `lib.blood` (159 LOC, 9 pub fn, 0 pub types)
+- `matching.blood` (1636 LOC, 5 pub fn, 1 pub types)
+- `scoring.blood` (1188 LOC, 9 pub fn, 6 pub types)
+- `time_estimates.blood` (152 LOC, 2 pub fn, 0 pub types)
+- `types.blood` (390 LOC, 0 pub fn, 18 pub types)
