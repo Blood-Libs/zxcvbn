@@ -1847,36 +1847,31 @@ details.module-row[open] .mod-body {
 }
 
 .sponsor-section h2 {
-  margin: 0 0 1rem;
-  font-size: 1.375rem;
+  margin: 0 0 0.85rem;
+  font-size: 1.125rem;
   font-weight: 700;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.015em;
   color: var(--text);
 }
 
 .sponsor-card {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 1.25rem 1.75rem;
   padding: 1.25rem 1.5rem;
   background: var(--card);
   border: 1px solid var(--border);
+  border-left: 4px solid var(--sponsor-link);
   border-radius: var(--radius);
-  transition: border-color var(--dur-fast) ease-out, box-shadow var(--dur-med) var(--ease-out-expo);
-}
-.sponsor-card:hover {
-  border-color: var(--border-strong);
-  box-shadow: var(--shadow-sm);
 }
 
 .sponsor-card-brand {
   display: flex;
   align-items: center;
-  gap: 1rem 1.25rem;
+  gap: 1.25rem;
   min-width: 0;
-  flex: 1 1 360px;
+  flex: 1 1 auto;
 }
 
 .sponsor-logo-link {
@@ -1884,14 +1879,13 @@ details.module-row[open] .mod-body {
   align-items: center;
   flex: 0 0 auto;
   min-height: 44px;
-  padding: 0.2rem 0;
-  border-radius: var(--radius-sm);
+  padding: 0.25rem 0;
 }
 
 .sponsor-logo-link img {
   height: 36px;
   width: auto;
-  max-width: 172px;
+  max-width: 171px;
 }
 
 .sponsor-copy {
@@ -1900,12 +1894,13 @@ details.module-row[open] .mod-body {
 
 .sponsor-eyebrow {
   display: block;
-  margin-bottom: 0.2rem;
+  font-family: var(--mono);
   font-size: 0.75rem;
   font-weight: 700;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: var(--muted);
+  color: var(--sponsor-link);
+  margin-bottom: 0.2rem;
 }
 
 .sponsor-copy p {
@@ -1913,7 +1908,6 @@ details.module-row[open] .mod-body {
   font-size: 0.9375rem;
   line-height: 1.5;
   color: var(--text);
-  max-width: 56ch;
 }
 
 .sponsor-copy a {
@@ -1945,16 +1939,13 @@ details.module-row[open] .mod-body {
   font-weight: 700;
   white-space: nowrap;
   text-decoration: none;
-  transition: background-color 150ms ease-out, transform 120ms ease-out;
+  transition: background-color 150ms ease-out;
 }
 
 .sponsor-btn:hover {
   background: var(--sponsor-brand-hover);
   color: var(--sponsor-brand-fg);
   text-decoration: none;
-}
-.sponsor-btn:active {
-  transform: scale(0.98);
 }
 
 .sponsor-btn:focus-visible,
